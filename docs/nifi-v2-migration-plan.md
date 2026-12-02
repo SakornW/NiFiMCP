@@ -31,6 +31,10 @@ Real containers in the dev sandbox: `apache/nifi:1.28.1` and `apache/nifi:2.13.0
   "Missing Processor"), e.g. `Base64EncodeContent`, `ConsumeKafka_2_6`,
   `DistributedMapCacheClientService`.
 
+**Scope caveat:** "succeeded" means the endpoints this server already uses behave the
+same on 2.13. It does **not** mean the MCP works flawlessly on 2.x (see §2), nor that
+it covers the NiFi 2.x API (see §6: about 68 of 380 operations).
+
 **Conclusion:** the breakage is not the HTTP API — it is (a) the *component
 vocabulary* the model uses and (b) behaviour around it. The plan focuses there.
 
@@ -132,3 +136,60 @@ docker run -d --name nifi2 -p 9443:8443 -e NIFI_WEB_PROXY_HOST=localhost:9443 \
 Configure both in `config.yaml` (`tls_verify: false`), start the REST bridge
 (`uvicorn nifi_mcp_server.server:app --port 8001`) and run
 `MCP_SERVER_PORT=8001 NIFI_TEST_SERVER_ID=<id> uv run pytest tests/core_operations tests/auto_features`.
+
+
+## 6. API coverage vs NiFi 2.13 — what is missing, and why it matters
+
+Measured against the OpenAPI spec shipped in the 2.13 container
+(`docs/rest-api/swagger.json`): **380 operations; this MCP server uses ~68 (≈18%)**.
+Every endpoint it uses still exists in 2.13. Coverage by area (used / total):
+
+| Area | Used | Area | Used |
+|---|---|---|---|
+| Process groups | 21/34 | Versions (registry / version control) | **0/20** |
+| Flow (`/flow/...`) | 10/68 | Controller (registry clients, NARs, flow-analysis rules, cluster) | **0/46** |
+| FlowFile queues | 6/8 | Connectors (new in 2.x) | **0/49** |
+| Processors | 4/18 | Parameter providers | **0/16** |
+| Controller services | 4/14 | Reporting tasks | **0/12** |
+| Parameter contexts | 3/14 | Remote process groups / site-to-site | **0/20** |
+| Provenance + events | 4/13 | Snippets, funnels, counters, diagnostics | **0/11** |
+| Ports, connections, labels | 14/16 | Tenants / policies / access | 2/20 |
+
+### 6.1 Gaps that matter most for pipeline development (proposed tools)
+
+Ranked by value for building, testing and promoting flows with an agent.
+
+| # | Missing API | Example use case in pipeline development | Proposed tool(s) |
+|---|---|---|---|
+| 1 | **Version control** — `/versions/process-groups/{id}` (start/stop/commit/update/revert), `/versions/update-requests`, `/process-groups/{id}/local-modifications`, `/controller/registry-clients` | "Commit my changes to the `orders-ingest` flow with message X", "what did I change since the last commit?", "upgrade UAT to v14 of the flow", "revert the PG to the last committed version". Today flows can only be exported/imported as files; a registry (NiFi Registry, or GitHub/GitLab registry clients in 2.x) is how teams promote dev → UAT → prod. | `get_version_control_status`, `list_local_changes`, `commit_flow_version`, `change_flow_version`, `revert_local_changes`, `list_registry_clients/buckets/flows` |
+| 2 | **Parameter context lifecycle** — `POST /parameter-contexts`, `/parameter-contexts/{id}/update-requests`, `/validation-requests`, assets | "Create `orders-dev` / `orders-uat` contexts with the same keys, different values", "change `db.url` and see which processors will be restarted/invalid first", upload a JDBC driver or truststore as a parameter **asset** (2.x). Currently only list/get/bind exist. | `create_parameter_context`, `update_parameters` (async request, with validation preview), `upload_parameter_asset` |
+| 3 | **Config verification & analysis** — `/processors/{id}/config/verification-requests`, same for controller services / parameter providers / registry clients; `/config/analysis` | "Before starting, verify the `PutDatabaseRecord` can actually connect" — NiFi runs the component's own connectivity checks (DB login, S3 bucket access, Kafka brokers) and reports per-step results. Turns build → start → read bulletins → fix loops into a single pre-flight. | `verify_component_config` |
+| 4 | **Flow analysis rules** — `/controller/flow-analysis-rules`, `/flow/flow-analysis/results/{pg}` | Enforce team standards automatically: "no `ExecuteStreamCommand`", "back-pressure must be set", "no processors in root". The agent runs analysis after building and fixes violations before review. | `list_flow_analysis_results`, `manage_flow_analysis_rule` |
+| 5 | **Component state** — `/processors/{id}/state`, `/state/clear-requests` (also CS, reporting tasks) | Re-ingest testing: "clear the `ListS3`/`QueryDatabaseTableRecord` state so it re-lists everything", inspect the last max-value column or listing timestamp when debugging "why didn't it pick up new rows". | `get_component_state`, `clear_component_state` |
+| 6 | **Copy / paste / snippets** — `/process-groups/{id}/copy`, `/paste`, `/snippets` (move into new PG) | "Duplicate this sub-flow for the second region", "wrap these 6 processors into a new process group" (refactoring), clone a PG into a sandbox to experiment safely. | `copy_components`, `paste_components`, `group_components_into_pg` |
+| 7 | **Funnels** — `/process-groups/{id}/funnels`, `/funnels/{id}` | Common pattern for merging many failure relationships into one error path; flows built by the agent currently cannot use them, and documenting existing flows that use funnels loses those edges. | add `funnel` to `create_nifi_*`/`delete_nifi_objects`/listing |
+| 8 | **Status history & statistics** — `/flow/processors/{id}/status/history`, `/flow/connections/{id}/statistics`, `/flow/process-groups/{id}/status/history` | Performance tuning: "throughput and back-pressure trend of this connection over the last hour", predicted time to back-pressure (connection statistics), before/after comparison when changing concurrency or batch size. | `get_status_history`, `get_connection_statistics` |
+| 9 | **Provenance lineage & replay** — `/provenance/lineage`, `/provenance-events/replays`, `/provenance-events/latest/{componentId}` | Debug splits/merges with a full lineage graph instead of event lists; "replay this failed flowfile after my fix" for fast iterate-and-retest; `latest/{componentId}` is a cheap way to inspect the last few events without a heavy query. | `get_flowfile_lineage`, `replay_provenance_event`, `get_latest_events` |
+| 10 | **Processor diagnostics, backlog, bulletin clear, thread terminate** — `/processors/{id}/diagnostics`, `/backlog-requests`, `/bulletins/clear-requests`, `DELETE /processors/{id}/threads` | Stuck processor: see thread dumps/active tasks; terminate hung threads instead of restarting NiFi; clear stale bulletins after a fix so the next status check is clean; backlog of `ConsumeKafka`/`ListS3` sources. | `get_processor_diagnostics`, `terminate_processor_threads`, `clear_bulletins` |
+| 11 | **Empty-all-connections & stop-sources** — `/process-groups/{id}/empty-all-connections-requests`, `PUT /flow/process-groups/{id}/sources` | Test reset in one call (currently purge iterates connections); "drain mode": stop only sources and let in-flight data finish before a change. | use in `purge_flowfiles`; `stop_sources` |
+| 12 | **Component definitions** — `/flow/processor-definition/...`, `/flow/controller-service-definition/...`, `/processors/{id}/descriptors` | Give the model accurate property names, allowable values and dependencies for the **installed** version (fixes guessed/1.x property names on 2.x). | `describe_component_type` |
+| 13 | **NAR manager** (2.x) — `/controller/nar-manager/nars` | "Which extension bundles are installed?", upload a custom/Python NAR to dev — key for the removed/unbundled types in §2. | `list_installed_nars` (read-only first) |
+| 14 | **Parameter providers** — `/parameter-providers/...` | Pull secrets/config from Vault, AWS Secrets Manager, etc. into parameter contexts and re-fetch after rotation. | `fetch_and_apply_parameters` |
+| 15 | **Connectors** (new in 2.x) | Packaged, step-configured integrations; managing them from the agent once the feature stabilises. | later |
+
+### 6.2 Lower priority for pipeline development
+
+* **Reporting tasks, controller-level services, controller config, cluster nodes,
+  system diagnostics, counters, JMX metrics** — operations/admin. Read-only
+  `get_system_diagnostics` (heap, repositories usage) is cheap and useful when a flow
+  "crashes NiFi"; mutating admin endpoints should stay out of an LLM tool set.
+* **Remote process groups / site-to-site** — needed only for multi-instance flows; add
+  listing for documentation completeness first.
+* **Tenants, policies, access** — keep out of scope (security-sensitive).
+
+### 6.3 Suggested order
+
+1 (version control) → 2 (parameter lifecycle) → 3 (verification) → 5 (state) →
+6/7 (copy-paste, funnels) → 12 (definitions, also fixes §2 vocabulary) → 8/9/10/11 → 4 → 13/14.
+Each new mutating tool should follow the existing patterns: phase tags,
+size-bounded results, async request/poll/delete for NiFi request resources.
