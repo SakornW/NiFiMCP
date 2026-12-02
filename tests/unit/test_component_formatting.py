@@ -1,17 +1,16 @@
 """Unit tests for component reference formatting."""
 
 import pytest
-from unittest.mock import patch, MagicMock
 
-# Mock FastMCP before any imports that might trigger core.py
-with patch('mcp.server.FastMCP') as mock_fastmcp:
-    mock_fastmcp.return_value = MagicMock()
-    from nifi_mcp_server.workflows.nodes.component_formatter import (
-        format_component_reference,
-        format_processor_reference,
-        format_component_for_table,
-        format_destination_reference
-    )
+# Imported without patching FastMCP: patching it here (at collection time) made
+# nifi_mcp_server.core.mcp a MagicMock for the whole session, turning every tool
+# imported afterwards into a MagicMock and breaking unrelated tests.
+from nifi_mcp_server.workflows.nodes.component_formatter import (
+    format_component_reference,
+    format_processor_reference,
+    format_component_for_table,
+    format_destination_reference
+)
 
 
 class TestComponentFormatting:
