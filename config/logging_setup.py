@@ -363,6 +363,34 @@ Progress: {extra[progress_message]}
                     diagnose=False # Disable traceback to avoid recursion issues
                 )
 
+    # --- NiFi API Access Log (server context only) ---
+    # One line per outbound HTTP call. Append-only so the operator can audit
+    # which NiFi endpoints have been hit across server restarts. Records are
+    # selected by extra[is_nifi_access]=True so they bypass the interface
+    # middleware (which would otherwise rewrite the message).
+    if context == 'server':
+        access_config = config.get('access_file', {})
+        if access_config.get('enabled', True):
+            access_level = access_config.get('level', 'INFO')
+            access_path_tmpl = access_config.get('path', "{log_directory}/access.log")
+            access_path = log_dir / Path(access_path_tmpl.format(log_directory=log_dir.name)).name
+            access_format = access_config.get(
+                'format',
+                "{time:YYYY-MM-DD HH:mm:ss.SSS} | {extra[server_id]:<14} | {extra[method]:<6} | {extra[status]:>3} | {extra[duration_ms]:>6}ms | {message}"
+            )
+            access_filter = lambda record: record["extra"].get("is_nifi_access") is True
+            logger.add(
+                access_path,
+                level=access_level.upper(),
+                format=access_format,
+                filter=access_filter,
+                mode="a",  # Append-only for retention; this is an audit log.
+                encoding='utf8',
+                enqueue=False,
+                backtrace=False,
+                diagnose=False,
+            )
+
     # stdlib loggers (not controlled by Loguru): httpx, MCP SDK, etc.
     # Cursor MCP often shows these on the [error] channel regardless of level.
     _stdlib_noisy = (

@@ -402,7 +402,16 @@ def filter_controller_service_data(controller_service_entity: Dict) -> Dict:
     revision = controller_service_entity.get("revision", {})
     config = component.get("config", {})
     properties = config.get("properties", {})
-    
+    # NiFi returns each referencing component as a full nested entity. On a
+    # shared CS used by hundreds of processors this can balloon a single
+    # response to multi-MB and break MCP stdio transport. Keep count + ids.
+    referencing_components = component.get("referencingComponents", []) or []
+    referencing_component_ids = [
+        ref.get("id")
+        for ref in referencing_components
+        if isinstance(ref, dict) and ref.get("id")
+    ]
+
     return {
         "id": controller_service_entity.get("id"),
         "name": component.get("name"),
@@ -412,7 +421,8 @@ def filter_controller_service_data(controller_service_entity: Dict) -> Dict:
         "validationStatus": component.get("validationStatus"),
         "validationErrors": component.get("validationErrors", []),
         "properties": properties,
-        "referencingComponents": component.get("referencingComponents", []),
+        "referencingComponentsCount": len(referencing_component_ids),
+        "referencingComponentIds": referencing_component_ids,
         "version": revision.get("version"),
         "bundle": component.get("bundle", {}),
         "controllerServiceApis": component.get("controllerServiceApis", []),
