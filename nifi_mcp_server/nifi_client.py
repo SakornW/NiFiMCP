@@ -45,6 +45,11 @@ def _is_transient_httpx_error(exc: BaseException) -> bool:
     )
 
 
+# Defaults for the shared httpx client (overridable per server in config.yaml).
+DEFAULT_TIMEOUT_SECONDS = 30.0
+DEFAULT_MAX_CONCURRENT_REQUESTS = 8
+
+
 # Define needed models locally
 class AuthParams:
     """Authentication parameters for NiFi."""
@@ -57,7 +62,9 @@ class NiFiClient:
 
     def __init__(self, base_url: str, username: Optional[str] = None, password: Optional[str] = None, 
                  tls_verify: bool = True, credential_callback: Optional[Callable[[str], Awaitable[Tuple[str, str]]]] = None,
-                 server_id: Optional[str] = None):
+                 server_id: Optional[str] = None,
+                 timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+                 max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS):
         """Initializes the NiFiClient.
 
         Args:
@@ -67,6 +74,9 @@ class NiFiClient:
             tls_verify: Whether to verify the server's TLS certificate. Defaults to True.
             credential_callback: Optional async callback function that takes a server_id and returns (username, password).
                                 If provided, will be called when credentials are needed.
+            timeout_seconds: Read/write timeout for NiFi API calls (connect timeout is capped at 10s).
+            max_concurrent_requests: Maximum simultaneous HTTP connections to NiFi. Extra requests
+                                queue client-side instead of flooding NiFi (protects NiFi's flow lock).
         """
         if not base_url:
             raise ValueError("base_url is required for NiFiClient")
@@ -76,6 +86,11 @@ class NiFiClient:
         self.tls_verify = tls_verify
         self.credential_callback = credential_callback
         self._client = None
+        self._client_token = None  # token the current httpx client was built with
+        self._retired_clients: List[httpx.AsyncClient] = []
+        self._auth_lock = asyncio.Lock()
+        self.timeout_seconds = float(timeout_seconds or DEFAULT_TIMEOUT_SECONDS)
+        self.max_concurrent_requests = max(1, int(max_concurrent_requests or DEFAULT_MAX_CONCURRENT_REQUESTS))
         self._token = None
         self._auth_config = None  # Cache auth configuration
         self._server_id = server_id
@@ -99,7 +114,12 @@ class NiFiClient:
         """
         if self._token is not None:
             return
-        await self.authenticate(server_id=self._server_id)
+        # Serialize logins: without this, N concurrent tool calls each hit
+        # /authentication/configuration and /access/token at the same time.
+        async with self._auth_lock:
+            if self._token is not None:
+                return
+            await self.authenticate(server_id=self._server_id)
 
     async def _handle_http_status_error(self, e: httpx.HTTPStatusError, context: str) -> None:
         """Clears the cached token when NiFi reports an expired/unauthorized session.
@@ -123,23 +143,33 @@ class NiFiClient:
             f"Clearing token for potential re-authentication."
         )
         self._token = None
-        # Force client recreation on next use
-        if self._client:
-            await self._client.aclose()
-            self._client = None
+        # Force client recreation on next use (other in-flight requests keep their client)
+        self._retire_client()
         raise NiFiAuthenticationError(
             f"Authentication token has expired. Please provide a new access token. "
             f"Original error: {e.response.status_code} - {error_text}"
         ) from e
 
+    def _retire_client(self) -> None:
+        """Detach the current httpx client without closing it.
+
+        Closing a client that other coroutines are still using kills their in-flight
+        requests with ``httpx.ReadError('')``. Retired clients are closed in ``close()``.
+        """
+        if self._client is not None:
+            self._retired_clients.append(self._client)
+        self._client = None
+        self._client_token = None
+
     async def _get_client(self):
-        """Returns an httpx client instance, configuring auth if token exists."""
-        # Always create a new client instance to ensure headers are fresh,
-        # especially after authentication. If performance becomes an issue,
-        # we could optimize, but this ensures correctness.
-        if self._client:
-             await self._client.aclose() # Ensure old connection is closed if recreating
-             self._client = None
+        """Returns the shared httpx client, (re)building it only when the auth token changed.
+
+        A single pooled client is reused for all calls so concurrent requests share
+        keep-alive connections and are capped at ``max_concurrent_requests``.
+        """
+        if self._client is not None and not self._client.is_closed and self._client_token == self._token:
+            return self._client
+        self._retire_client()
 
         headers = {}
         cookies = {}
@@ -156,8 +186,14 @@ class NiFiClient:
             verify=self.tls_verify,
             headers=headers,
             cookies=cookies if cookies else None,
-            timeout=30.0 # Keep timeout
+            # pool=None: queue behind the connection limit instead of failing with PoolTimeout
+            timeout=httpx.Timeout(self.timeout_seconds, connect=min(10.0, self.timeout_seconds), pool=None),
+            limits=httpx.Limits(
+                max_connections=self.max_concurrent_requests,
+                max_keepalive_connections=self.max_concurrent_requests,
+            ),
         )
+        self._client_token = self._token
         return self._client
 
     async def get_authentication_config(self) -> Dict[str, Any]:
@@ -352,10 +388,8 @@ class NiFiClient:
                         logger.warning(f"Token format may be invalid (expected JWT with 3 parts, got {len(token_parts)} parts)")
                     self._token = stored_token.strip()
                     self._token_from_oidc = True
-                    # Force recreation of the main client with the token
-                    if self._client:
-                        await self._client.aclose()
-                    self._client = None
+                    # Main client is rebuilt with the new token on next use
+                    self._retire_client()
                     logger.debug(f"Token set, client recreated. is_authenticated={self.is_authenticated}")
                     return
                 else:
@@ -395,10 +429,8 @@ class NiFiClient:
                 self._token_from_oidc = False
                 logger.info("Authentication successful.")
                 
-                # Force recreation of the main client with the token
-                if self._client:
-                    await self._client.aclose()
-                self._client = None
+                # Main client is rebuilt with the new token on next use
+                self._retire_client()
 
             except httpx.HTTPStatusError as e:
                 error_text = e.response.text
@@ -421,9 +453,14 @@ class NiFiClient:
 
     async def close(self):
         """Closes the underlying httpx client."""
-        if self._client:
-            await self._client.aclose()
-            self._client = None
+        self._retire_client()
+        retired, self._retired_clients = self._retired_clients, []
+        for c in retired:
+            try:
+                await c.aclose()
+            except Exception as e:  # pragma: no cover - best effort cleanup
+                logger.debug(f"Error closing retired httpx client: {e}")
+        if retired:
             logger.info("NiFi client connection closed.")
 
     # --- Placeholder for other API methods ---

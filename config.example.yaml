@@ -7,6 +7,10 @@ nifi:
       username: "" # Optional: Username for NiFi basic auth
       password: "" # Optional: Password for NiFi basic auth - DO NOT COMMIT REAL PASSWORDS
       tls_verify: false # Set to true for valid certs, false for self-signed (dev only)
+      # Optional HTTP tuning (defaults shown). max_concurrent_requests caps simultaneous
+      # connections to NiFi so recursive tools cannot flood it; extra calls queue client-side.
+      # timeout_seconds: 30
+      # max_concurrent_requests: 8
     # Add more NiFi server configurations here as needed
     # - id: "nifi-dev-example"
     #   name: "Development NiFi Example"

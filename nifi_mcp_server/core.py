@@ -82,6 +82,16 @@ async def _get_credential_callback(server_id: str) -> Callable[[str], Awaitable[
         )
     return callback
 
+def _client_tuning_kwargs(server_conf: dict) -> dict:
+    """Optional per-server HTTP tuning from config.yaml (timeout_seconds, max_concurrent_requests)."""
+    kwargs = {}
+    if server_conf.get("timeout_seconds") is not None:
+        kwargs["timeout_seconds"] = float(server_conf["timeout_seconds"])
+    if server_conf.get("max_concurrent_requests") is not None:
+        kwargs["max_concurrent_requests"] = int(server_conf["max_concurrent_requests"])
+    return kwargs
+
+
 async def get_nifi_client(server_id: str, bound_logger = logger) -> NiFiClient:
     """Gets or creates an authenticated NiFi client for the specified server ID."""
     bound_logger.info(f"Requesting NiFi client for server ID: {server_id}")
@@ -109,7 +119,8 @@ async def get_nifi_client(server_id: str, bound_logger = logger) -> NiFiClient:
         password=server_conf.get('password'),  # May be None
         tls_verify=server_conf.get('tls_verify', True),
         credential_callback=credential_callback,
-        server_id=server_id
+        server_id=server_id,
+        **_client_tuning_kwargs(server_conf),
     )
     bound_logger.debug(f"Instantiated NiFiClient for {server_conf.get('url')}")
 
@@ -155,6 +166,7 @@ async def create_nifi_client(server_id: str, bound_logger = logger) -> NiFiClien
         tls_verify=server_conf.get("tls_verify", True),
         credential_callback=credential_callback,
         server_id=server_id,
+        **_client_tuning_kwargs(server_conf),
     )
     bound_logger.debug(f"Instantiated un-authenticated NiFiClient for {server_conf.get('url')}")
     return client
