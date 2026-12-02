@@ -1,10 +1,16 @@
 # Placeholder for configuration loading (API keys etc.)
+import functools
 import os
+import sys
 import yaml
 from pathlib import Path
 # Remove streamlit import
 # import streamlit as st
 # from dotenv import load_dotenv # Removed dotenv import
+
+# All diagnostics go to stderr: in MCP stdio mode stdout is the JSON-RPC channel,
+# and any stray line there corrupts the protocol stream.
+_print = functools.partial(print, file=sys.stderr)
 
 # Define project root assuming this file is in config/settings.py
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -92,7 +98,7 @@ def _load_yaml_config(config_path: Path, default_config: dict) -> dict:
         try:
             with open(config_path, 'r') as f:
                 config_data = yaml.safe_load(f)
-                print(f"Successfully loaded configuration from {config_path}")
+                _print(f"Successfully loaded configuration from {config_path}")
                 # Simple merge strategy: Update default with loaded data (won't handle deep merges)
                 merged_config = default_config.copy()
                 if config_data:
@@ -107,10 +113,10 @@ def _load_yaml_config(config_path: Path, default_config: dict) -> dict:
                     merged_config = update_dict(merged_config, config_data)
                 return merged_config
         except Exception as e:
-            print(f"Warning: Error loading configuration from {config_path}: {e}. Using defaults.")
+            _print(f"Warning: Error loading configuration from {config_path}: {e}. Using defaults.")
             return default_config
     else:
-        print(f"Warning: Configuration file not found at {config_path}. Using defaults.")
+        _print(f"Warning: Configuration file not found at {config_path}. Using defaults.")
         return default_config
 
 # Load Logging Config
@@ -138,7 +144,7 @@ def get_nifi_server_config(server_id: str) -> dict | None:
     for server in get_nifi_servers():
         if server.get('id') == server_id:
             return server
-    print(f"Warning: NiFi server configuration not found for ID: {server_id}")
+    _print(f"Warning: NiFi server configuration not found for ID: {server_id}")
     return None
 
 
@@ -244,30 +250,30 @@ def is_expert_help_available() -> bool:
         return False
 
 # Print loaded configuration (excluding sensitive values like full NiFi server details)
-print("\nLoaded application configuration:")
-print(f"OPENAI_MODELS: {OPENAI_MODELS}")
-print(f"GEMINI_MODELS: {GEMINI_MODELS}")
-print(f"PERPLEXITY_MODELS: {PERPLEXITY_MODELS}")
-print(f"ANTHROPIC_MODELS: {ANTHROPIC_MODELS}")
-print(f"GOOGLE_API_KEY configured: {'Yes' if GOOGLE_API_KEY else 'No'}")
-print(f"OPENAI_API_KEY configured: {'Yes' if OPENAI_API_KEY else 'No'}")
-print(f"PERPLEXITY_API_KEY configured: {'Yes' if PERPLEXITY_API_KEY else 'No'}")
-print(f"ANTHROPIC_API_KEY configured: {'Yes' if ANTHROPIC_API_KEY else 'No'}")
+_print("\nLoaded application configuration:")
+_print(f"OPENAI_MODELS: {OPENAI_MODELS}")
+_print(f"GEMINI_MODELS: {GEMINI_MODELS}")
+_print(f"PERPLEXITY_MODELS: {PERPLEXITY_MODELS}")
+_print(f"ANTHROPIC_MODELS: {ANTHROPIC_MODELS}")
+_print(f"GOOGLE_API_KEY configured: {'Yes' if GOOGLE_API_KEY else 'No'}")
+_print(f"OPENAI_API_KEY configured: {'Yes' if OPENAI_API_KEY else 'No'}")
+_print(f"PERPLEXITY_API_KEY configured: {'Yes' if PERPLEXITY_API_KEY else 'No'}")
+_print(f"ANTHROPIC_API_KEY configured: {'Yes' if ANTHROPIC_API_KEY else 'No'}")
 expert_provider, expert_model = get_expert_help_config()
-print(f"Expert Help Model: {expert_provider}:{expert_model if expert_provider and expert_model else 'Not configured'}")
-print(f"Expert Help Available: {'Yes' if is_expert_help_available() else 'No'}")
+_print(f"Expert Help Model: {expert_provider}:{expert_model if expert_provider and expert_model else 'Not configured'}")
+_print(f"Expert Help Available: {'Yes' if is_expert_help_available() else 'No'}")
 nifi_server_summary = [(s.get('id', 'N/A'), s.get('name', 'N/A')) for s in get_nifi_servers()]
-print(f"NiFi Servers configured: {len(nifi_server_summary)} {nifi_server_summary if nifi_server_summary else '(None)'}")
-print(f"Logging config loaded: {'Yes' if LOGGING_CONFIG != DEFAULT_LOGGING_CONFIG else 'No (Using Defaults)'}")
+_print(f"NiFi Servers configured: {len(nifi_server_summary)} {nifi_server_summary if nifi_server_summary else '(None)'}")
+_print(f"Logging config loaded: {'Yes' if LOGGING_CONFIG != DEFAULT_LOGGING_CONFIG else 'No (Using Defaults)'}")
 
 # Print MCP Feature Flags status (Auto-Stop and Auto-Purge are always on)
-print("\nMCP Feature Flags:")
-print(f"  Auto-Delete Enabled: {get_feature_auto_delete_enabled()}")
+_print("\nMCP Feature Flags:")
+_print(f"  Auto-Delete Enabled: {get_feature_auto_delete_enabled()}")
 
 # Print Logging Configuration status
-print("\nLogging Configuration:")
-print(f"  LLM Enqueue Enabled: {get_llm_enqueue_enabled()}")
-print(f"  Interface Debug Enabled: {get_interface_debug_enabled()}")
+_print("\nLogging Configuration:")
+_print(f"  LLM Enqueue Enabled: {get_llm_enqueue_enabled()}")
+_print(f"  Interface Debug Enabled: {get_interface_debug_enabled()}")
 
 # --- Workflow Configuration Accessors ---
 
@@ -296,11 +302,11 @@ def is_workflow_enabled(workflow_name: str) -> bool:
     return workflow_name in get_enabled_workflows()
 
 # Print Workflow Configuration status
-print("\nWorkflow Configuration:")
-print(f"  Execution Mode: {get_workflow_execution_mode()}")
-print(f"  Default Action Limit: {get_workflow_action_limit()}")
-print(f"  Retry Attempts: {get_workflow_retry_attempts()}")
-print(f"  Enabled Workflows: {get_enabled_workflows()}")
+_print("\nWorkflow Configuration:")
+_print(f"  Execution Mode: {get_workflow_execution_mode()}")
+_print(f"  Default Action Limit: {get_workflow_action_limit()}")
+_print(f"  Retry Attempts: {get_workflow_retry_attempts()}")
+_print(f"  Enabled Workflows: {get_enabled_workflows()}")
 
 # --- Documentation Workflow Configuration Accessors ---
 

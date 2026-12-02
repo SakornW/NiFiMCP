@@ -14,11 +14,11 @@ try:
     from .settings import LOGGING_CONFIG, PROJECT_ROOT, get_llm_enqueue_enabled, get_interface_debug_enabled
 except ImportError:
     # Fallback for potential execution context issues, adjust as needed
-    print("Could not import settings relative to logging_setup. Trying absolute.")
+    print("Could not import settings relative to logging_setup. Trying absolute.", file=sys.stderr)
     try:
         from config.settings import LOGGING_CONFIG, PROJECT_ROOT, get_llm_enqueue_enabled, get_interface_debug_enabled
     except ImportError:
-        print("FATAL: Could not import LOGGING_CONFIG or PROJECT_ROOT from config.settings")
+        print("FATAL: Could not import LOGGING_CONFIG or PROJECT_ROOT from config.settings", file=sys.stderr)
         # Provide minimal default config to prevent crashing if import fails completely
         PROJECT_ROOT = Path(".") 
         LOGGING_CONFIG = {
