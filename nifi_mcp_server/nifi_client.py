@@ -2900,8 +2900,21 @@ class NiFiClient:
     # Controller Service Methods
     # ==========================================
 
-    async def list_controller_services(self, process_group_id: str, user_request_id: str = "-", action_id: str = "-") -> List[Dict]:
-        """Lists controller services within a specified process group."""
+    async def list_controller_services(
+        self,
+        process_group_id: str,
+        user_request_id: str = "-",
+        action_id: str = "-",
+        include_ancestor_groups: bool = True,
+    ) -> List[Dict]:
+        """Lists controller services within a specified process group.
+
+        Args:
+            include_ancestor_groups: NiFi's default (True) also returns every service defined in
+                ancestor groups. Pass False when walking a hierarchy or listing "services in this
+                PG" - otherwise each level re-fetches all ancestors' services (duplicates, and
+                much slower on large flows).
+        """
         local_logger = logger.bind(user_request_id=user_request_id, action_id=action_id)
         
         if not self._token:
@@ -2911,7 +2924,8 @@ class NiFiClient:
         endpoint = f"/flow/process-groups/{process_group_id}/controller-services"
         try:
             local_logger.info(f"Fetching controller services for group {process_group_id} from {self.base_url}{endpoint}")
-            response = await client.get(endpoint)
+            params = None if include_ancestor_groups else {"includeAncestorGroups": "false"}
+            response = await client.get(endpoint, params=params)
             response.raise_for_status()
             data = response.json()
             # The response is typically a ControllerServicesEntity which has a 'controllerServices' key containing a list

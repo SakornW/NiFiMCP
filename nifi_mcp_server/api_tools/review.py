@@ -237,7 +237,9 @@ async def _list_components_recursively_with_timeout(
                 raw_objects = await nifi_client.list_connections(pg_id, user_request_id=user_request_id, action_id=action_id)
                 current_level_objects = _format_connection_summary(raw_objects)
             elif object_type == "controller_services":
-                raw_objects = await nifi_client.list_controller_services(pg_id, user_request_id=user_request_id, action_id=action_id)
+                raw_objects = await nifi_client.list_controller_services(
+                    pg_id, user_request_id=user_request_id, action_id=action_id, include_ancestor_groups=False
+                )
                 current_level_objects = _format_controller_service_summary(raw_objects)
             elif object_type == "ports":
                 input_ports = await nifi_client.get_input_ports(pg_id)
