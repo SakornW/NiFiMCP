@@ -756,6 +756,54 @@ async def operate_nifi_objects(
     return results
 
 
+
+# --- invoke_http_endpoint safety limits ---
+DEFAULT_HTTP_RESPONSE_BYTES = 64 * 1024
+MAX_HTTP_RESPONSE_BYTES = 1024 * 1024
+MAX_HTTP_TIMEOUT_SECONDS = 120
+_SENSITIVE_HEADER_NAMES = {
+    "authorization", "proxy-authorization", "cookie", "set-cookie",
+    "x-api-key", "api-key", "x-auth-token", "x-access-token",
+}
+# Cloud instance-metadata endpoints: reachable from the MCP host, never a NiFi flow.
+_BLOCKED_HOSTS = {"metadata.google.internal", "metadata", "metadata.azure.com"}
+
+
+def _redact_headers(headers: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """Mask credential-bearing header values before logging or returning them to the LLM."""
+    if not headers:
+        return {}
+    return {
+        k: ("***REDACTED***" if str(k).lower() in _SENSITIVE_HEADER_NAMES else v)
+        for k, v in headers.items()
+    }
+
+
+def _blocked_url_reason(url: str) -> Optional[str]:
+    """Return a reason string if the URL must not be called (non-HTTP or metadata/link-local)."""
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "invalid URL"
+    if parts.scheme not in ("http", "https"):
+        return "only http:// and https:// URLs are allowed"
+    host = (parts.hostname or "").strip("[]").lower()
+    if not host:
+        return "URL has no host"
+    if host in _BLOCKED_HOSTS:
+        return "cloud metadata endpoints are blocked"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if ip.is_link_local or (ip.version == 6 and ip == ipaddress.ip_address("fd00:ec2::254")):
+        return "link-local / cloud metadata addresses are blocked"
+    return None
+
+
 @mcp.tool()
 @tool_phases(["Operate", "Verify"])
 async def invoke_http_endpoint(
@@ -764,7 +812,8 @@ async def invoke_http_endpoint(
     method: Literal["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"] = "POST",
     payload: Optional[Union[str, Dict[str, Any]]] = None,
     headers: Optional[Dict[str, str]] = None,
-    timeout_seconds: int = 10
+    timeout_seconds: int = 10,
+    max_response_bytes: int = DEFAULT_HTTP_RESPONSE_BYTES,
 ) -> Dict:
     """
     Sends an HTTP request to a specified URL, typically to test a NiFi flow endpoint (e.g., ListenHTTP).
@@ -790,7 +839,8 @@ async def invoke_http_endpoint(
         method: The HTTP method to use (e.g., GET, POST). Defaults to POST.
         payload: The request body. If a dictionary, it will be sent as JSON with 'Content-Type: application/json' unless overridden in headers. If a string, it's sent as is.
         headers: A dictionary of custom request headers.
-        timeout_seconds: Maximum time in seconds to wait for a response. Defaults to 10.
+        timeout_seconds: Maximum time in seconds to wait for a response. Defaults to 10 (max 120).
+        max_response_bytes: Maximum response body bytes returned (default 64 KiB, max 1 MiB). Larger bodies are truncated.
 
     Returns:
         A dictionary describing the outcome:
@@ -799,7 +849,8 @@ async def invoke_http_endpoint(
           "message": "Descriptive message of the outcome.",
           "response_status_code": Optional[int],  # e.g., 200, 404, 500
           "response_headers": Optional[Dict[str, str]],
-          "response_body": Optional[str], # Response body as text (potentially truncated)
+          "response_body": Optional[str], # Response body as text (truncated to max_response_bytes)
+          "response_truncated": bool,
           "request_details": { # Details of the request sent
             "url": str,
             "method": str,
@@ -818,7 +869,13 @@ async def invoke_http_endpoint(
     local_logger = local_logger.bind(target_url=url, http_method=method, process_group_id=process_group_id)
     local_logger.info(f"Attempting to invoke HTTP endpoint.")
 
-    request_headers = headers or {}
+    request_headers = dict(headers or {})
+    timeout_seconds = max(1, min(int(timeout_seconds), MAX_HTTP_TIMEOUT_SECONDS))
+    max_response_bytes = max(0, min(int(max_response_bytes), MAX_HTTP_RESPONSE_BYTES))
+    blocked_reason = _blocked_url_reason(url)
+    if blocked_reason:
+        local_logger.warning(f"Refusing invoke_http_endpoint to {url}: {blocked_reason}")
+        raise ToolError(f"Refusing to call {url}: {blocked_reason}")
     content_to_send = None
     payload_type = "none"
     
@@ -845,7 +902,7 @@ async def invoke_http_endpoint(
                      "response_status_code": None,
                      "response_headers": None,
                      "response_body": None,
-                     "request_details": {"url": url, "method": method, "headers": request_headers, "payload_type": "dict (serialization failed)"}
+                     "request_details": {"url": url, "method": method, "headers": _redact_headers(request_headers), "payload_type": "dict (serialization failed)"}
                  }
                  # Still try to get flow status even after JSON serialization error
                  local_logger.info(f"Checking flow status for process group {process_group_id} after JSON error")
@@ -868,39 +925,41 @@ async def invoke_http_endpoint(
 
         # Log the headers being sent *before* the request
         final_request_headers = request_headers
-        local_logger.debug(f"Sending request: Method={method}, URL={url}, Headers={final_request_headers}, Payload Type={payload_type}")
+        local_logger.debug(f"Sending request: Method={method}, URL={url}, Headers={_redact_headers(final_request_headers)}, Payload Type={payload_type}")
 
         request_details_for_response = {
             "url": url,
             "method": method,
-            "headers": final_request_headers,
+            "headers": _redact_headers(final_request_headers),
             "payload_type": payload_type
         }
 
         async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-            response = await client.request(
+            async with client.stream(
                 method=method,
                 url=url,
                 headers=final_request_headers,
                 content=content_to_send
-            )
+            ) as response:
+                # Read at most max_response_bytes; never buffer an unbounded body.
+                body = bytearray()
+                response_truncated = False
+                async for chunk in response.aiter_bytes():
+                    remaining = max_response_bytes - len(body)
+                    if len(chunk) > remaining:
+                        body.extend(chunk[:remaining])
+                        response_truncated = True
+                        break
+                    body.extend(chunk)
 
-            # Attempt to decode body, handle potential errors
-            response_body_text = None
-            try:
-                response_body_text = response.text
-                # Optional: Truncate large responses
-                # max_len = 1024
-                # if len(response_body_text) > max_len:
-                #     response_body_text = response_body_text[:max_len] + "... (truncated)"
-            except Exception as decode_err:
-                local_logger.warning(f"Could not decode response body: {decode_err}")
-                response_body_text = "<Could not decode response body>"
+            response_body_text = bytes(body).decode(response.encoding or "utf-8", errors="replace")
+            if response_truncated:
+                response_body_text += f"... [truncated at {max_response_bytes} bytes]"
 
-            response_headers_dict = dict(response.headers)
+            response_headers_dict = _redact_headers(dict(response.headers))
             local_logger.info(f"Received response: Status={response.status_code}")
             local_logger.debug(f"Response Headers: {response_headers_dict}")
-            local_logger.debug(f"Response Body: {response_body_text}") # Be mindful of logging sensitive data
+            local_logger.debug(f"Response Body (first 500 chars): {response_body_text[:500]}")
 
             # Check if status code indicates an HTTP error (4xx or 5xx)
             if 400 <= response.status_code < 600:
@@ -910,6 +969,7 @@ async def invoke_http_endpoint(
                     "response_status_code": response.status_code,
                     "response_headers": response_headers_dict,
                     "response_body": response_body_text,
+                    "response_truncated": response_truncated,
                     "request_details": request_details_for_response
                 }
             else:
@@ -919,6 +979,7 @@ async def invoke_http_endpoint(
                     "response_status_code": response.status_code,
                     "response_headers": response_headers_dict,
                     "response_body": response_body_text,
+                    "response_truncated": response_truncated,
                     "request_details": request_details_for_response
                 }
 
@@ -954,7 +1015,7 @@ async def invoke_http_endpoint(
             "response_status_code": None,
             "response_headers": None,
             "response_body": None,
-            "request_details": {"url": url, "method": method, "headers": request_headers, "payload_type": payload_type}
+            "request_details": {"url": url, "method": method, "headers": _redact_headers(request_headers), "payload_type": payload_type}
         }
 
     # Always attempt to get flow status, even after errors/timeouts
