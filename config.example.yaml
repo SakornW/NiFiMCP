@@ -1,7 +1,8 @@
 nifi:
   flow_export_directory: "flow_exports"  # Directory for saved flow JSON backups (relative to project root or absolute path)
   # Directories where export_flow_to_path / import_flow_definition / replace_process_group_from_file /
-  # diff_flow_json may read or write .json files. Defaults to the project root + flow_export_directory.
+  # diff_flow_json may read or write .json files. Defaults to flow_export_directory only.
+  # Hidden files/directories (e.g. .cursor/mcp.json) are always refused.
   # flow_file_roots:
   #   - "~/git/nifi-flows"
   servers:

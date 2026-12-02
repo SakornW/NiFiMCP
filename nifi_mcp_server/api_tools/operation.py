@@ -1,4 +1,7 @@
 import asyncio
+import ipaddress
+import socket
+from urllib.parse import urlsplit
 from typing import List, Dict, Optional, Any, Union, Literal
 import httpx
 import json
@@ -13,6 +16,7 @@ from ..request_context import current_nifi_client, current_request_logger, curre
 # Import utils helper for filtering PG data
 from .utils import (
     tool_phases,
+    clamp_int,
     # ensure_authenticated, # Removed
     filter_created_processor_data, # Keep for processor/port paths
     filter_process_group_data, # Add for process group path
@@ -20,7 +24,7 @@ from .utils import (
     filter_drop_request_data,
     smart_parameter_validation
 )
-from nifi_mcp_server.nifi_client import NiFiClient, NiFiAuthenticationError
+from nifi_mcp_server.nifi_client import NiFiClient, NiFiAuthenticationError, read_capped
 from mcp.server.fastmcp.exceptions import ToolError
 
 # Import status checking function from review module
@@ -765,8 +769,14 @@ _SENSITIVE_HEADER_NAMES = {
     "authorization", "proxy-authorization", "cookie", "set-cookie",
     "x-api-key", "api-key", "x-auth-token", "x-access-token",
 }
-# Cloud instance-metadata endpoints: reachable from the MCP host, never a NiFi flow.
-_BLOCKED_HOSTS = {"metadata.google.internal", "metadata", "metadata.azure.com"}
+# Cloud instance-metadata endpoints are reachable from the MCP host but are never a NiFi
+# flow endpoint. IPv4 169.254.169.254 (AWS/GCP/Azure/OCI) and 169.254.170.2 (ECS) are
+# covered by the link-local check; these are the remaining well-known addresses.
+_METADATA_ADDRESSES = {
+    ipaddress.ip_address("fd00:ec2::254"),    # AWS IMDS over IPv6
+    ipaddress.ip_address("100.100.100.200"),  # Alibaba Cloud
+    ipaddress.ip_address("192.0.0.192"),      # Oracle Cloud (legacy)
+}
 
 
 def _redact_headers(headers: Optional[Dict[str, str]]) -> Dict[str, str]:
@@ -779,28 +789,36 @@ def _redact_headers(headers: Optional[Dict[str, str]]) -> Dict[str, str]:
     }
 
 
-def _blocked_url_reason(url: str) -> Optional[str]:
-    """Return a reason string if the URL must not be called (non-HTTP or metadata/link-local)."""
-    import ipaddress
-    from urllib.parse import urlsplit
+def _is_blocked_address(ip: ipaddress._BaseAddress) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_link_local or ip in _METADATA_ADDRESSES
 
+
+async def _blocked_url_reason(url: str) -> Optional[str]:
+    """Return a reason string if the URL must not be called (non-HTTP or metadata/link-local).
+
+    The host is resolved and every resulting address is checked, so numeric forms
+    (``http://2852039166/``, ``0xa9fea9fe``) and DNS names pointing at metadata
+    addresses are caught too. Unresolvable hosts are allowed (the request fails anyway).
+    """
     try:
         parts = urlsplit(url)
     except ValueError:
         return "invalid URL"
     if parts.scheme not in ("http", "https"):
         return "only http:// and https:// URLs are allowed"
-    host = (parts.hostname or "").strip("[]").lower()
+    host = (parts.hostname or "").strip("[]").lower().rstrip(".")
     if not host:
         return "URL has no host"
-    if host in _BLOCKED_HOSTS:
-        return "cloud metadata endpoints are blocked"
     try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
+        infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError):
         return None
-    if ip.is_link_local or (ip.version == 6 and ip == ipaddress.ip_address("fd00:ec2::254")):
-        return "link-local / cloud metadata addresses are blocked"
+    for info in infos:
+        addr = info[4][0].split("%", 1)[0]  # drop IPv6 zone id
+        if _is_blocked_address(ipaddress.ip_address(addr)):
+            return "link-local / cloud metadata addresses are blocked"
     return None
 
 
@@ -842,6 +860,10 @@ async def invoke_http_endpoint(
         timeout_seconds: Maximum time in seconds to wait for a response. Defaults to 10 (max 120).
         max_response_bytes: Maximum response body bytes returned (default 64 KiB, max 1 MiB). Larger bodies are truncated.
 
+    Raises:
+        ToolError: before any request, if the URL is not http(s) or resolves to a
+            link-local / cloud-metadata address.
+
     Returns:
         A dictionary describing the outcome:
         {
@@ -870,15 +892,20 @@ async def invoke_http_endpoint(
     local_logger.info(f"Attempting to invoke HTTP endpoint.")
 
     request_headers = dict(headers or {})
-    timeout_seconds = max(1, min(int(timeout_seconds), MAX_HTTP_TIMEOUT_SECONDS))
-    max_response_bytes = max(0, min(int(max_response_bytes), MAX_HTTP_RESPONSE_BYTES))
-    blocked_reason = _blocked_url_reason(url)
+    timeout_seconds = clamp_int(timeout_seconds, 1, MAX_HTTP_TIMEOUT_SECONDS, "timeout_seconds")
+    max_response_bytes = clamp_int(max_response_bytes, 0, MAX_HTTP_RESPONSE_BYTES, "max_response_bytes")
+    blocked_reason = await _blocked_url_reason(url)
     if blocked_reason:
         local_logger.warning(f"Refusing invoke_http_endpoint to {url}: {blocked_reason}")
         raise ToolError(f"Refusing to call {url}: {blocked_reason}")
     content_to_send = None
     payload_type = "none"
     
+    # Redacted copy for logs / results; refreshed once the payload type is known.
+    request_details_for_response = {
+        "url": url, "method": method, "headers": _redact_headers(request_headers), "payload_type": payload_type
+    }
+
     # Initialize flow status structure
     flow_status = {
         "success": False,
@@ -923,67 +950,63 @@ async def invoke_http_endpoint(
             content_to_send = payload.encode('utf-8') # Assume UTF-8 for strings
             payload_type = "string"
 
-        # Log the headers being sent *before* the request
-        final_request_headers = request_headers
-        local_logger.debug(f"Sending request: Method={method}, URL={url}, Headers={_redact_headers(final_request_headers)}, Payload Type={payload_type}")
-
         request_details_for_response = {
             "url": url,
             "method": method,
-            "headers": _redact_headers(final_request_headers),
+            "headers": _redact_headers(request_headers),
             "payload_type": payload_type
         }
+        local_logger.debug(f"Sending request: {request_details_for_response}")
 
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-            async with client.stream(
-                method=method,
-                url=url,
-                headers=final_request_headers,
-                content=content_to_send
-            ) as response:
-                # Read at most max_response_bytes; never buffer an unbounded body.
-                body = bytearray()
-                response_truncated = False
-                async for chunk in response.aiter_bytes():
-                    remaining = max_response_bytes - len(body)
-                    if len(chunk) > remaining:
-                        body.extend(chunk[:remaining])
-                        response_truncated = True
-                        break
-                    body.extend(chunk)
+        async def _send() -> tuple:
+            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+                async with client.stream(
+                    method=method,
+                    url=url,
+                    # identity: the byte cap then bounds what is received, not a decompressed bomb
+                    headers={"Accept-Encoding": "identity", **request_headers},
+                    content=content_to_send
+                ) as response:
+                    # Read at most max_response_bytes; never buffer an unbounded body.
+                    body, truncated = await read_capped(response, max_response_bytes)
+                    return response, body, truncated
 
-            response_body_text = bytes(body).decode(response.encoding or "utf-8", errors="replace")
-            if response_truncated:
-                response_body_text += f"... [truncated at {max_response_bytes} bytes]"
+        # httpx timeouts are per read; also bound the whole exchange (slow-drip servers).
+        try:
+            response, body, response_truncated = await asyncio.wait_for(_send(), timeout=2 * timeout_seconds)
+        except asyncio.TimeoutError:
+            raise httpx.TimeoutException(f"no complete response within {2 * timeout_seconds}s") from None
 
-            response_headers_dict = _redact_headers(dict(response.headers))
-            local_logger.info(f"Received response: Status={response.status_code}")
-            local_logger.debug(f"Response Headers: {response_headers_dict}")
-            local_logger.debug(f"Response Body (first 500 chars): {response_body_text[:500]}")
+        response_body_text = body.decode(response.encoding or "utf-8", errors="replace")
+        if response_truncated:
+            response_body_text += f"... [truncated at {max_response_bytes} bytes]"
 
-            # Check if status code indicates an HTTP error (4xx or 5xx)
-            if 400 <= response.status_code < 600:
-                http_result = {
-                    "status": "http_error",
-                    "message": f"Endpoint returned HTTP error status code: {response.status_code}",
-                    "response_status_code": response.status_code,
-                    "response_headers": response_headers_dict,
-                    "response_body": response_body_text,
-                    "response_truncated": response_truncated,
-                    "request_details": request_details_for_response
-                }
-            else:
-                http_result = {
-                    "status": "success",
-                    "message": f"Successfully received response from endpoint.",
-                    "response_status_code": response.status_code,
-                    "response_headers": response_headers_dict,
-                    "response_body": response_body_text,
-                    "response_truncated": response_truncated,
-                    "request_details": request_details_for_response
-                }
+        response_headers_dict = _redact_headers(dict(response.headers))
+        local_logger.info(f"Received response: Status={response.status_code}")
+        local_logger.debug(f"Response Headers: {response_headers_dict}")
+        local_logger.debug(f"Response Body (first 500 chars): {response_body_text[:500]}")
 
-
+        # Check if status code indicates an HTTP error (4xx or 5xx)
+        if 400 <= response.status_code < 600:
+            http_result = {
+                "status": "http_error",
+                "message": f"Endpoint returned HTTP error status code: {response.status_code}",
+                "response_status_code": response.status_code,
+                "response_headers": response_headers_dict,
+                "response_body": response_body_text,
+                "response_truncated": response_truncated,
+                "request_details": request_details_for_response
+            }
+        else:
+            http_result = {
+                "status": "success",
+                "message": f"Successfully received response from endpoint.",
+                "response_status_code": response.status_code,
+                "response_headers": response_headers_dict,
+                "response_body": response_body_text,
+                "response_truncated": response_truncated,
+                "request_details": request_details_for_response
+            }
 
     except httpx.TimeoutException:
         local_logger.warning(f"Request timed out after {timeout_seconds} seconds.")
@@ -1015,7 +1038,7 @@ async def invoke_http_endpoint(
             "response_status_code": None,
             "response_headers": None,
             "response_body": None,
-            "request_details": {"url": url, "method": method, "headers": _redact_headers(request_headers), "payload_type": payload_type}
+            "request_details": request_details_for_response
         }
 
     # Always attempt to get flow status, even after errors/timeouts

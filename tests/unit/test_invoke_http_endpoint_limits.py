@@ -1,7 +1,6 @@
 """invoke_http_endpoint must not buffer unbounded bodies, leak secrets, or hit metadata IPs."""
 
 import asyncio
-import os
 
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
@@ -17,19 +16,24 @@ from nifi_mcp_server.api_tools.operation import (
     "url",
     [
         "http://169.254.169.254/latest/meta-data/",
+        "http://2852039166/",               # decimal form of 169.254.169.254
+        "http://0xA9FEA9FE/",               # hex form
+        "http://169.254.43518/",            # short dotted form
+        "http://[::ffff:169.254.169.254]/",  # IPv4-mapped IPv6
         "http://[fe80::1]/",
-        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://[fd00:ec2::254]/",          # AWS IMDS over IPv6
+        "http://100.100.100.200/",          # Alibaba metadata
         "file:///etc/passwd",
         "ftp://example.com/x",
     ],
 )
 def test_blocked_urls(url):
-    assert _blocked_url_reason(url)
+    assert asyncio.run(_blocked_url_reason(url))
 
 
-@pytest.mark.parametrize("url", ["http://localhost:9999/x", "https://nifi.internal:8443/a", "http://10.0.0.5/b"])
+@pytest.mark.parametrize("url", ["http://localhost:9999/x", "https://nifi.internal.invalid:8443/a", "http://10.0.0.5/b"])
 def test_allowed_urls(url):
-    assert _blocked_url_reason(url) is None
+    assert asyncio.run(_blocked_url_reason(url)) is None
 
 
 def test_redact_headers():
@@ -42,9 +46,8 @@ def test_blocked_url_raises_tool_error():
         asyncio.run(invoke_http_endpoint(url="http://169.254.169.254/", process_group_id="root", method="GET"))
 
 
-def test_large_response_is_truncated(monkeypatch):
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-        monkeypatch.delenv(k, raising=False)
+@pytest.mark.usefixtures("no_env_proxy")
+def test_large_response_is_truncated():
     big = b"y" * (3 * 1024 * 1024)
 
     async def run():
@@ -74,6 +77,5 @@ def test_large_response_is_truncated(monkeypatch):
     result = asyncio.run(run())
     assert result["status"] == "success", result
     assert result["response_truncated"] is True
-    assert result["response_body"].startswith("y" * 1000)
-    assert len(result["response_body"]) < 1100
+    assert result["response_body"] == "y" * 1000 + "... [truncated at 1000 bytes]"
     assert result["request_details"]["headers"]["Authorization"] == "***REDACTED***"

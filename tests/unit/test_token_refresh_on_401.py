@@ -55,13 +55,9 @@ def test_401_session_expired_clears_token_and_raises_auth_error():
 
     assert "Authentication token has expired" in str(excinfo.value)
     assert client._token is None, "cached token must be dropped so the store is re-read"
-    assert client._client is None
-    # The old httpx client is retired (not closed under other in-flight requests)
-    # and is closed when the NiFiClient itself is closed.
-    assert stub in client._retired_clients
+    # The shared httpx client is kept (other calls may be in flight); the next call
+    # re-authenticates and the new token is applied to it in place.
     assert stub.closed is False
-    asyncio.run(client.close())
-    assert stub.closed is True
 
 
 def test_401_unauthorized_body_also_clears_token():

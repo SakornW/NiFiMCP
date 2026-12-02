@@ -37,4 +37,24 @@ def test_no_temp_files_left_behind(tmp_path):
     for i in range(5):
         store.set_token(f"s{i}", "t")
     store.clear_token("s0")
-    assert sorted(x.name for x in tmp_path.iterdir()) == ["tokens.json"]
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["tokens.json", "tokens.json.lock"]
+    assert store.get_all_server_ids() == ["s1", "s2", "s3", "s4"]
+
+
+def test_concurrent_updates_from_two_stores_are_not_lost(tmp_path):
+    """Two processes (here: two instances) updating different keys must both persist."""
+    import threading
+
+    p = tmp_path / "tokens.json"
+    a, b = TokenStore(str(p)), TokenStore(str(p))
+
+    def writer(store, prefix):
+        for i in range(30):
+            store.set_token(f"{prefix}{i}", "t")
+
+    threads = [threading.Thread(target=writer, args=(a, "a")), threading.Thread(target=writer, args=(b, "b"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(TokenStore(str(p)).get_all_server_ids()) == 60

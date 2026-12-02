@@ -10,6 +10,7 @@ from ..core import mcp
 # Removed nifi_api_client import
 from .utils import (
     tool_phases,
+    clamp_int,
     # ensure_authenticated, # Removed - authentication handled by factory
     _format_processor_summary,
     _format_connection_summary,
@@ -2414,8 +2415,9 @@ async def get_process_group_status(
         raise ToolError(f"An unexpected error occurred: {e}") from e
 
 
-# Upper bound on events returned per trace_flowfile page (each event lists parent/child UUIDs).
-MAX_TRACE_EVENTS_PER_PAGE = 500
+# Upper bound on provenance events / flowfile summaries per trace_flowfile or
+# list_flowfiles page (each event can carry many attributes and parent/child UUIDs).
+MAX_PROVENANCE_EVENTS_PER_PAGE = 500
 
 
 async def _fetch_provenance_events_by_uuid(
@@ -2497,7 +2499,7 @@ async def trace_flowfile(
     local_logger = current_request_logger.get() or logger
     if not nifi_client:
         raise ToolError("NiFi client not found in context.")
-    max_events = max(1, min(int(max_events), MAX_TRACE_EVENTS_PER_PAGE))
+    max_events = clamp_int(max_events, 1, MAX_PROVENANCE_EVENTS_PER_PAGE, "max_events")
     offset = 0
     if continuation_token:
         if continuation_token.startswith("offset:"):
@@ -2606,7 +2608,7 @@ async def list_flowfiles(
             offset = int(continuation_token.split(":", 1)[1])
         except (ValueError, IndexError):
             offset = 0
-    max_results = max(1, min(int(max_results), MAX_TRACE_EVENTS_PER_PAGE))
+    max_results = clamp_int(max_results, 1, MAX_PROVENANCE_EVENTS_PER_PAGE, "max_results")
     local_logger = local_logger.bind(target_id=target_id, target_type=target_type, max_results=max_results)
     local_logger.info(f"Listing flowfiles for {target_type} {target_id}")
 
@@ -2811,7 +2813,9 @@ async def get_flowfile_event_details(
 
     Args:
         event_id: The specific numeric ID of the provenance event.
-        max_content_bytes: Max bytes of content to return (default 4096, hard max 1 MiB). If larger, returns size info only.
+        max_content_bytes: Max bytes of content to return (default 4096, hard max 1 MiB). If the declared
+            size is larger, returns size info only (content_too_large); if NiFi sends more than declared,
+            content is cut at the limit and content_truncated is set.
         max_attributes: Max attribute entries to return (default 30). Use continuation or accept truncation.
 
     Returns:
@@ -2823,8 +2827,9 @@ async def get_flowfile_event_details(
     if not nifi_client:
         raise ToolError("NiFi client context is not set.")
 
-    # Hard ceiling regardless of what the caller (LLM) asks for.
-    max_content_bytes = max(0, min(int(max_content_bytes), MAX_PROVENANCE_CONTENT_BYTES))
+    # Hard ceiling regardless of what the caller (LLM) asks for; the declared-size check
+    # below must use the effective limit.
+    max_content_bytes = clamp_int(max_content_bytes, 0, MAX_PROVENANCE_CONTENT_BYTES, "max_content_bytes")
     local_logger = local_logger.bind(event_id=event_id, max_content_bytes=max_content_bytes)
     local_logger.info("Getting FlowFile event details.")
 
@@ -2847,6 +2852,7 @@ async def get_flowfile_event_details(
         "content_identical": False,
         "content_included": False,
         "content_too_large": False,
+        "content_truncated": False,
         "content": None,
         "content_type": None,
     }
@@ -2929,22 +2935,20 @@ async def get_flowfile_event_details(
         if input_size > 0:
             try:
                 local_logger.info(f"Retrieving input content ({input_size} bytes)")
-                input_content, in_trunc = await nifi_client.read_provenance_event_content(
+                input_content, input_truncated = await nifi_client.read_provenance_event_content(
                     event_id, "input", max_content_bytes
                 )
-                if in_trunc:
-                    results["content_too_large"] = True
+                results["content_truncated"] = results["content_truncated"] or input_truncated
             except Exception as e:
                 local_logger.warning(f"Could not retrieve input content: {e}")
 
         if output_size > 0:
             try:
                 local_logger.info(f"Retrieving output content ({output_size} bytes)")
-                output_content, out_trunc = await nifi_client.read_provenance_event_content(
+                output_content, output_truncated = await nifi_client.read_provenance_event_content(
                     event_id, "output", max_content_bytes
                 )
-                if out_trunc:
-                    results["content_too_large"] = True
+                results["content_truncated"] = results["content_truncated"] or output_truncated
             except Exception as e:
                 local_logger.warning(f"Could not retrieve output content: {e}")
 

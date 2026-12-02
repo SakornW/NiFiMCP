@@ -105,24 +105,8 @@ async def get_nifi_client(server_id: str, bound_logger = logger) -> NiFiClient:
         available = get_token_store_keys()
         bound_logger.debug(f"No token in store for {server_id}. Available tokens: {available}")
     
+    client = await create_nifi_client(server_id, bound_logger=bound_logger)
     server_conf = get_nifi_server_config(server_id)
-    if not server_conf:
-        bound_logger.error(f"Configuration for NiFi server ID '{server_id}' not found.")
-        raise ValueError(f"NiFi server configuration not found for ID: {server_id}")
-
-    # Get credential callback
-    credential_callback = await _get_credential_callback(server_id)
-
-    client = NiFiClient(
-        base_url=server_conf.get('url'),
-        username=server_conf.get('username'),  # May be None
-        password=server_conf.get('password'),  # May be None
-        tls_verify=server_conf.get('tls_verify', True),
-        credential_callback=credential_callback,
-        server_id=server_id,
-        **_client_tuning_kwargs(server_conf),
-    )
-    bound_logger.debug(f"Instantiated NiFiClient for {server_conf.get('url')}")
 
     try:
         # Ensure client is authenticated

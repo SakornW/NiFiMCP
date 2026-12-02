@@ -250,21 +250,18 @@ async def set_nifi_server(server_id: str) -> Dict[str, Any]:
     new_client = await create_nifi_client(server_id, bound_logger=local_logger)
 
     if old_client:
-        try:
-            await old_client.close()
-        except Exception as e:
-            local_logger.warning(f"Error closing previous NiFi client: {e}")
-
-        old_client.base_url = new_client.base_url
-        old_client.username = new_client.username
-        old_client.password = new_client.password
-        old_client.tls_verify = new_client.tls_verify
-        old_client.credential_callback = new_client.credential_callback
-        old_client._server_id = server_id
-        old_client._token = None
-        old_client._token_from_oidc = False
-        old_client._auth_config = None
-        old_client._client = None
+        # Shared by every tool call in the session: reconfigure in place. In-flight calls
+        # keep the old connection pool (it is drained, not closed under them).
+        old_client.reconfigure(
+            base_url=new_client.base_url,
+            username=new_client.username,
+            password=new_client.password,
+            tls_verify=new_client.tls_verify,
+            credential_callback=new_client.credential_callback,
+            server_id=server_id,
+            timeout_seconds=new_client.timeout_seconds,
+            max_concurrent_requests=new_client.max_concurrent_requests,
+        )
     else:
         # Fallback: if there's no client in the current context yet,
         # set the new client here. Subsequent calls should still consult

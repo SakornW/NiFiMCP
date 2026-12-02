@@ -13,7 +13,6 @@ from typing import Dict, Any
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, FileResponse
-from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
 
 # Add parent directory to path for imports
@@ -22,7 +21,7 @@ parent_dir = os.path.dirname(current_dir)
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
-from config.network_security import allowed_origin_regex, bind_host, is_allowed_origin
+from config.network_security import apply_local_only_policy, bind_host
 
 # Setup logging
 try:
@@ -47,15 +46,9 @@ app = FastAPI(
 )
 
 # Add CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    # Only local browser origins: the API is unauthenticated and can drive NiFi.
-    # Override with NIFIMCP_ALLOWED_ORIGIN_REGEX (see config/network_security.py).
-    allow_origin_regex=allowed_origin_regex(),
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Unauthenticated API that can drive NiFi: local Host/Origin only, no cross-site writes.
+# Overrides: NIFIMCP_ALLOWED_HOSTS / NIFIMCP_ALLOWED_ORIGIN_REGEX (config/network_security.py).
+apply_local_only_policy(app)
 
 # Mount static files
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -90,13 +83,8 @@ async def get_index():
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     """WebSocket endpoint for real-time communication."""
-    # Browsers do not apply CORS to WebSockets: without this check any web page the
-    # user visits could open ws://localhost:<port>/ws and drive the chat/NiFi tools.
-    origin = websocket.headers.get("origin")
-    if not is_allowed_origin(origin):
-        logger.warning(f"Rejecting WebSocket from disallowed origin: {origin}")
-        await websocket.close(code=1008)
-        return
+    # Cross-site WebSocket connections are rejected by LocalOnlyMiddleware
+    # (browsers do not apply CORS to WebSockets).
     await manager.connect(websocket)
     
     try:
