@@ -151,34 +151,31 @@ def get_nifi_server_config(server_id: str) -> dict | None:
     return None
 
 
-def get_flow_export_directory() -> str:
-    """Returns the resolved flow export directory (absolute path). Relative paths are resolved against PROJECT_ROOT."""
-    raw = _APP_CONFIG.get('nifi', {}).get('flow_export_directory', DEFAULT_APP_CONFIG['nifi'].get('flow_export_directory', 'flow_exports'))
-    if not raw:
-        raw = 'flow_exports'
-    path = Path(raw)
+def _resolve_project_path(raw: str) -> str:
+    """Absolute, resolved path; '~' expanded, relative paths resolved against PROJECT_ROOT."""
+    path = Path(os.path.expanduser(str(raw)))
     if not path.is_absolute():
         path = PROJECT_ROOT / path
     return str(path.resolve())
+
+
+def get_flow_export_directory() -> str:
+    """Returns the resolved flow export directory (absolute path). Relative paths are resolved against PROJECT_ROOT."""
+    raw = _APP_CONFIG.get('nifi', {}).get('flow_export_directory', DEFAULT_APP_CONFIG['nifi'].get('flow_export_directory', 'flow_exports'))
+    return _resolve_project_path(raw or 'flow_exports')
+
 
 def get_flow_file_roots() -> list[str]:
     """Directories the flow-as-code tools may read/write JSON in (absolute, resolved).
 
     Configure with nifi.flow_file_roots (list; relative entries resolve against
-    PROJECT_ROOT). Defaults to the project root and the flow export directory.
+    PROJECT_ROOT). Defaults to the flow export directory only - not the project root,
+    which holds nifi_tokens.json and MCP client configs.
     """
     raw = _APP_CONFIG.get('nifi', {}).get('flow_file_roots') or []
     if isinstance(raw, str):
         raw = [raw]
-    roots = []
-    for entry in raw:
-        path = Path(os.path.expanduser(str(entry)))
-        if not path.is_absolute():
-            path = PROJECT_ROOT / path
-        roots.append(str(path.resolve()))
-    if not roots:
-        roots = [str(PROJECT_ROOT.resolve()), get_flow_export_directory()]
-    return roots
+    return [_resolve_project_path(entry) for entry in raw] or [get_flow_export_directory()]
 
 # --- MCP Feature Flags --- Accessors ---
 def get_feature_auto_stop_enabled(headers: dict | None = None) -> bool:

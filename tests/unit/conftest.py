@@ -56,3 +56,40 @@ def nifi_test_server_id():
 def anyio_backend():
     """Configure anyio to only use asyncio backend for unit tests."""
     return 'asyncio' 
+
+# --- Shared fixtures for NiFiClient / tool tests -------------------------------
+
+_PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+
+
+@pytest.fixture
+def no_env_proxy(monkeypatch):
+    """Drop proxy env vars so httpx talks to local test servers directly."""
+    for var in _PROXY_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture
+def app_config(monkeypatch):
+    """Set config.yaml values for one test: app_config("mcp_features", "max_tool_result_chars", 10)."""
+    import config.settings as settings
+
+    def set_value(section: str, key: str, value):
+        updated = dict(settings._APP_CONFIG.get(section) or {})
+        updated[key] = value
+        monkeypatch.setitem(settings._APP_CONFIG, section, updated)
+
+    return set_value
+
+
+@pytest.fixture
+def make_nifi_client():
+    """Factory for an already-'authenticated' NiFiClient (fake token), optionally on a mock transport."""
+    from nifi_mcp_server.nifi_client import NiFiClient
+
+    def make(base_url: str = "https://nifi.example/nifi-api", token: str = "tok", **kwargs):
+        client = NiFiClient(base_url=base_url, server_id="s", **kwargs)
+        client._token = token
+        return client
+
+    return make

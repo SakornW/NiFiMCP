@@ -100,3 +100,38 @@ Correlated with the operator's logs:
 3. S5: header-only bearer auth for OIDC.
 4. C10/C11: per-process logs; move blocking calls off the event loop.
 5. Replace `mermaid.ink` with client-side rendering.
+
+---
+
+## 7. Follow-up: independent review pass
+
+Seven review agents (readability, security, development patterns, and the
+`/simplify` reuse / simplification / efficiency / altitude angles) re-checked the
+`main_v1` changes. Applied:
+
+| Finding | Change |
+|---|---|
+| CSRF still possible: CORS does not block "simple" cross-site POSTs (verified against `/api/chat/` and the credentials endpoint) | `LocalOnlyMiddleware` rejects POST/PUT/PATCH/DELETE with a non-local `Origin` or `Sec-Fetch-Site: cross-site`; cross-site WebSockets handled in the same place. |
+| DNS rebinding: no Host-header check (verified) | Host allow-list (`localhost`, `127.0.0.1`, `[::1]`; `NIFIMCP_ALLOWED_HOSTS` to extend). |
+| SSRF bypasses: decimal/hex/short IPv4 forms, IPv4-mapped IPv6, trailing dot, missing metadata IPs; decompression bomb under the byte cap; per-read (not total) timeout | Resolve host and check every address; more metadata IPs; `Accept-Encoding: identity`; overall deadline. |
+| Default flow roots (project root) covered `nifi_tokens.json`, `.cursor/mcp.json` | Default is the flow export directory only; hidden files/dirs always refused; case-sensitive `.json`. |
+| Size guard fired on nested tool-to-tool calls and after side effects, inviting the model to repeat a mutation | Applied only at the outermost call; message states the operation already ran and must not be repeated. |
+| Retired httpx clients (and their sockets) accumulated for the whole session | Token change updates the auth header in place on the one pooled client; no retirement. |
+| Concurrent 401s could discard a freshly obtained token | Only clear the token the failing request actually used. |
+| `pool=None` could wait forever | Bounded pool wait (4× read timeout); `PoolTimeout` no longer retried. |
+| `set_nifi_server` closed the live client under in-flight calls and dropped tuning | `NiFiClient.reconfigure()` drains the old client and applies the new server's settings. |
+| Token store: leftover read lock with no writer lock; lost updates across processes | Sidecar `.lock` file around read-modify-write; dead code removed. |
+| Duplicated logic (capped read loop, clamps, timeout/client construction, CORS wiring, path resolution, client builders) | `read_capped`, `clamp_int`, `NiFiClient._timeout/_new_http_client`, `apply_local_only_policy`, `_resolve_project_path`, `get_nifi_client` → `create_nifi_client`. |
+| Access-log lines duplicated into console/server.log; server id from global state | Filtered from those sinks; hooks bound per client with its own server id. |
+| `content_too_large` meant two things | Separate `content_truncated` flag. |
+| Tests reached into httpx privates, duplicated proxy/config plumbing | Shared fixtures (`no_env_proxy`, `app_config`, `make_nifi_client`) and a `transport=` injection point on `NiFiClient`. |
+
+Skipped (noted for later): sanitising chat-UI HTML (DOMPurify) — still open as P5,
+and now the most important remaining web-UI issue; per-REST-request client (pooling and
+throttle apply per stdio session / per REST request, not per NiFi server); central
+`_request()` helper for all ~70 client methods; redirecting fd 1 at the stdio boundary;
+own-group-only services in `document_nifi_flow` (would change documented output);
+`referencingComponentsCount` (from master, kept for compatibility).
+
+Verification after this pass: 195 unit tests pass; live probes (33 client operations)
+pass on NiFi 1.28.1 and 2.13.0; 200 concurrent calls with 0 failures.

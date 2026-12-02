@@ -18,30 +18,30 @@ from nifi_mcp_server.request_context import current_nifi_client
 
 
 @pytest.fixture(autouse=True)
-def _allow_tmp_flow_root(tmp_path, monkeypatch):
-    """Tests write under tmp_path; allow it as a flow_file_roots entry."""
-    import config.settings as settings
-
-    nifi_cfg = dict(settings._APP_CONFIG.get("nifi", {}))
-    nifi_cfg["flow_file_roots"] = [str(tmp_path)]
-    monkeypatch.setitem(settings._APP_CONFIG, "nifi", nifi_cfg)
+def _allow_tmp_flow_root(tmp_path, app_config):
+    """Tests write under tmp_path; allow it as the only flow_file_roots entry."""
+    app_config("nifi", "flow_file_roots", [str(tmp_path)])
 
 
 @pytest.mark.anyio
-async def test_paths_outside_roots_or_non_json_are_rejected(tmp_path):
-    with pytest.raises(ToolError, match="outside the allowed"):
-        await diff_flow_json(path_a="/etc/passwd.json", path_b=str(tmp_path / "b.json"))
-    with pytest.raises(ToolError, match=r"Only \.json"):
-        await diff_flow_json(path_a=str(tmp_path / "a.txt"), path_b=str(tmp_path / "b.json"))
-    with pytest.raises(ToolError, match="outside the allowed"):
-        await diff_flow_json(path_a=str(tmp_path / ".." / "escape.json"), path_b=str(tmp_path / "b.json"))
-    mock_client = MagicMock()
-    token = current_nifi_client.set(mock_client)
-    try:
-        with pytest.raises(ToolError, match=r"Only \.json"):
-            await export_flow_to_path(path=str(tmp_path / ".bashrc"))
-    finally:
-        current_nifi_client.reset(token)
+@pytest.mark.parametrize("make_path,match", [
+    (lambda t: "/etc/passwd.json", "outside the allowed"),
+    (lambda t: str(t / ".." / "escape.json"), "outside the allowed"),
+    (lambda t: str(t / "a.txt"), r"Only \.json"),
+    (lambda t: str(t / "flow.JSON"), r"Only \.json"),
+    (lambda t: str(t / ".cursor" / "mcp.json"), "Hidden"),
+], ids=["outside_root", "dotdot_escape", "non_json", "uppercase_ext", "hidden_dir"])
+async def test_rejected_paths(tmp_path, make_path, match):
+    with pytest.raises(ToolError, match=match):
+        await diff_flow_json(path_a=make_path(tmp_path), path_b=str(tmp_path / "b.json"))
+
+
+def test_default_roots_exclude_project_root(app_config):
+    import config.settings as settings
+
+    app_config("nifi", "flow_file_roots", [])
+    assert settings.get_flow_file_roots() == [settings.get_flow_export_directory()]
+    assert str(settings.PROJECT_ROOT.resolve()) not in settings.get_flow_file_roots()
 
 
 @pytest.mark.anyio

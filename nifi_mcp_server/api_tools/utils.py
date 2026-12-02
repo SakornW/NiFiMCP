@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import json
+from contextvars import ContextVar
 from typing import List, Dict, Optional, Any, Union, Literal
 from loguru import logger as _logger # Use _logger to avoid potential conflict
 
@@ -11,6 +12,8 @@ from ..core import mcp # Removed nifi_api_client
 # Removed imports for NiFi types/exceptions previously needed by ensure_authenticated
 # from nifi_mcp_server.nifi_client import NiFiClient, NiFiAuthenticationError
 from mcp.server.fastmcp.exceptions import ToolError
+
+from config.settings import get_max_tool_result_chars
 
 # --- Phase Tagging Decorator --- 
 PHASE_TAGS_ATTR = "_tool_phases"
@@ -28,100 +31,112 @@ def is_mcp_only_tool(name: str) -> bool:
     return name in _mcp_only_tool_names
 
 
+CHARS_PER_TOKEN = 4
+
+# Nesting depth of tool_phases-wrapped calls. Tools call other tools internally
+# (e.g. layout -> list_nifi_objects); size limits and token accounting apply only
+# to the outermost call, i.e. what is actually returned to the client.
+_tool_call_depth: ContextVar[int] = ContextVar("_tool_call_depth", default=0)
+
+
+def _json_len(obj: Any) -> int:
+    """Length of obj serialized as JSON (non-serializable values via str); 0 if it cannot be serialized."""
+    try:
+        return len(json.dumps(obj, default=str))
+    except Exception:
+        return 0
+
+
 def _estimate_tokens(obj: Any) -> int:
-    """Rough token estimate: len(json.dumps(...))/4. Uses default=str for non-serializable values."""
-    try:
-        return len(json.dumps(obj, default=str)) // 4
-    except Exception:
-        return 0
+    """Rough token estimate: JSON length / CHARS_PER_TOKEN."""
+    return _json_len(obj) // CHARS_PER_TOKEN
 
 
-def _accumulate_session_tokens(args: tuple, kwargs: dict, result: Any, tool_name: str = "") -> None:
-    """Update session token counters and enforce the max tool result size.
-
-    Oversized results (e.g. documenting/listing a huge flow, big flowfile attributes)
-    can exceed client limits or the model's context and kill the session; they are
-    replaced by a ToolError that tells the model how to narrow the request.
-    """
+def _accumulate_session_tokens(args: tuple, kwargs: dict, result: Any, result_chars: Optional[int] = None) -> None:
+    """Update session_total_tokens_in and session_total_tokens_out from this tool call."""
     from ..request_context import session_total_tokens_in, session_total_tokens_out
-    try:
-        result_chars = len(json.dumps(result, default=str))
-    except Exception:
-        result_chars = 0
-    tokens_in = _estimate_tokens({"args": args, "kwargs": kwargs})
-    session_total_tokens_in.set((session_total_tokens_in.get() or 0) + tokens_in)
-    limit = _max_tool_result_chars()
-    if limit and result_chars > limit:
-        _logger.warning(f"Tool '{tool_name}' result too large ({result_chars} chars > {limit}); rejecting.")
-        raise ToolError(
-            f"Result of '{tool_name}' is too large ({result_chars:,} chars, limit {limit:,}). "
-            "Narrow the request instead of retrying as-is: target a specific process_group_id, "
-            "lower max_depth, use a smaller page size with continuation_token, request a "
-            "summary/doc_optimized output profile, or exclude properties/attributes."
-        )
-    session_total_tokens_out.set((session_total_tokens_out.get() or 0) + result_chars // 4)
+    if result_chars is None:
+        result_chars = _json_len(result)
+    session_total_tokens_in.set(session_total_tokens_in.get() + _estimate_tokens({"args": args, "kwargs": kwargs}))
+    session_total_tokens_out.set(session_total_tokens_out.get() + result_chars // CHARS_PER_TOKEN)
 
 
-def _max_tool_result_chars() -> int:
-    try:
-        from config.settings import get_max_tool_result_chars
-        return get_max_tool_result_chars()
-    except Exception:
-        return 0
+def _enforce_result_size(tool_name: str, result_chars: int) -> None:
+    """Reject results larger than mcp_features.max_tool_result_chars (0 = unlimited).
+
+    Oversized results (huge flows, big attribute maps) can exceed client limits or the
+    model's context and kill the session. The tool has already run at this point, so the
+    message must not invite the model to repeat a modifying call.
+    """
+    limit = get_max_tool_result_chars()
+    if not limit or result_chars <= limit:
+        return
+    _logger.warning(f"Tool '{tool_name}' result too large ({result_chars} chars > {limit}); not returned.")
+    raise ToolError(
+        f"The result of '{tool_name}' is too large to return ({result_chars:,} chars, limit {limit:,}). "
+        "The tool itself already ran: if it changes NiFi (create/update/delete/start/stop), the "
+        "change was applied - do NOT repeat it; confirm with a narrow read instead. For read "
+        "tools, narrow the request: target a specific process_group_id, lower max_depth, use a "
+        "smaller page size with continuation_token, a summary/doc_optimized output profile, or "
+        "exclude properties/attributes."
+    )
 
 
-def _check_phase_and_call(tool_name: str, tool_phases_list: List[str], func: Any, *args: Any, **kwargs: Any) -> Any:
-    """Run phase check then call func. Used by sync wrapper."""
+def _finish_tool_call(tool_name: str, args: tuple, kwargs: dict, result: Any) -> Any:
+    """Post-call bookkeeping for the outermost tool call: size limit, then token accounting."""
+    result_chars = _json_len(result)
+    _enforce_result_size(tool_name, result_chars)
+    _accumulate_session_tokens(args, kwargs, result, result_chars)
+    return result
+
+
+def _check_phase(tool_name: str, tool_phases_list: List[str]) -> None:
+    """Raise ToolError if the session phase does not allow this tool (control tools always allowed)."""
     from ..request_context import current_nifi_phase
     phase = current_nifi_phase.get()
-    if not phase or (phase and str(phase).strip().lower() == "all"):
-        result = func(*args, **kwargs)
-        _accumulate_session_tokens(args, kwargs, result, tool_name)
-        return result
-    if tool_name in CONTROL_TOOL_NAMES:
-        result = func(*args, **kwargs)
-        _accumulate_session_tokens(args, kwargs, result, tool_name)
-        return result
-    if not tool_phases_list:
-        result = func(*args, **kwargs)
-        _accumulate_session_tokens(args, kwargs, result, tool_name)
-        return result
-    allowed = [p.lower() for p in tool_phases_list]
-    if phase.strip().lower() not in allowed:
+    if not phase or str(phase).strip().lower() == "all":
+        return
+    if tool_name in CONTROL_TOOL_NAMES or not tool_phases_list:
+        return
+    if phase.strip().lower() not in [p.lower() for p in tool_phases_list]:
         raise ToolError(
             f"Phase is set to '{phase}'. This tool is not allowed in this phase. "
             f"Allowed phases for this tool: {', '.join(tool_phases_list)}."
         )
-    result = func(*args, **kwargs)
-    _accumulate_session_tokens(args, kwargs, result, tool_name)
+
+
+def _check_phase_and_call(tool_name: str, tool_phases_list: List[str], func: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run phase check then call func. Used by sync wrapper."""
+    _check_phase(tool_name, tool_phases_list)
+    depth_token = _tool_call_depth.set(_tool_call_depth.get() + 1)
+    try:
+        result = func(*args, **kwargs)
+    finally:
+        _tool_call_depth.reset(depth_token)
+    if _tool_call_depth.get() == 0:
+        _finish_tool_call(tool_name, args, kwargs, result)
     return result
 
 
 async def _check_phase_and_call_async(tool_name: str, tool_phases_list: List[str], func: Any, *args: Any, **kwargs: Any) -> Any:
     """Run phase check then await func. Used by async wrapper."""
-    from ..request_context import current_nifi_phase
-    phase = current_nifi_phase.get()
-    if not phase or (phase and str(phase).strip().lower() == "all"):
+    _check_phase(tool_name, tool_phases_list)
+    depth_token = _tool_call_depth.set(_tool_call_depth.get() + 1)
+    try:
         result = await func(*args, **kwargs)
-        _accumulate_session_tokens(args, kwargs, result, tool_name)
-        return result
-    if tool_name in CONTROL_TOOL_NAMES:
-        result = await func(*args, **kwargs)
-        _accumulate_session_tokens(args, kwargs, result, tool_name)
-        return result
-    if not tool_phases_list:
-        result = await func(*args, **kwargs)
-        _accumulate_session_tokens(args, kwargs, result, tool_name)
-        return result
-    allowed = [p.lower() for p in tool_phases_list]
-    if phase.strip().lower() not in allowed:
-        raise ToolError(
-            f"Phase is set to '{phase}'. This tool is not allowed in this phase. "
-            f"Allowed phases for this tool: {', '.join(tool_phases_list)}."
-        )
-    result = await func(*args, **kwargs)
-    _accumulate_session_tokens(args, kwargs, result, tool_name)
+    finally:
+        _tool_call_depth.reset(depth_token)
+    if _tool_call_depth.get() == 0:
+        _finish_tool_call(tool_name, args, kwargs, result)
     return result
+
+
+def clamp_int(value: Any, lo: int, hi: int, name: str) -> int:
+    """Clamp a model-supplied integer argument into [lo, hi]; ToolError if it is not a number."""
+    try:
+        return max(lo, min(int(value), hi))
+    except (TypeError, ValueError):
+        raise ToolError(f"'{name}' must be an integer, got {value!r}.") from None
 
 
 def tool_phases(phases: List[str], mcp_only: bool = False):

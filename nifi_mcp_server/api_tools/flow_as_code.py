@@ -46,14 +46,18 @@ def _resolve_path(path: str) -> Path:
     if not path or not str(path).strip():
         raise ToolError("path is required.")
     resolved = Path(path).expanduser().resolve()
-    if resolved.suffix.lower() != ".json":
+    if resolved.suffix != ".json":
         raise ToolError(f"Only .json flow definition files are allowed (got {resolved.name!r}).")
     roots = [Path(r) for r in get_flow_file_roots()]
-    if not any(resolved == r or r in resolved.parents for r in roots):
+    root = next((r for r in roots if r in resolved.parents), None)
+    if root is None:
         raise ToolError(
             f"Path {resolved} is outside the allowed flow directories: "
             f"{', '.join(str(r) for r in roots)}. Add a directory to nifi.flow_file_roots in config.yaml."
         )
+    # Hidden files/dirs inside a root are tool/secret configs (.cursor/mcp.json, .vscode/...), never flows.
+    if any(part.startswith(".") for part in resolved.relative_to(root).parts):
+        raise ToolError(f"Hidden files and directories are not allowed: {resolved}")
     return resolved
 
 

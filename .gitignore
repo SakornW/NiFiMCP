@@ -13,6 +13,7 @@ docs/plans/
 docs/libdocs/
 chat_history.db
 nifi_tokens.json
+nifi_tokens.json.lock
 nifi_chat_ui/system_prompt copy 2.md
 .cursor/plans/
 .cursor/mcp.json

@@ -177,6 +177,11 @@ def is_server_module(record):
         
     return any(module_name.startswith(server_mod) for server_mod in SERVER_MODULES)
 
+
+def _not_access_record(record) -> bool:
+    """NiFi access-log lines go only to access.log, not console/server.log."""
+    return record["extra"].get("is_nifi_access") is not True
+
 def setup_logging(context: str | None = None):
     """Configures Loguru based on LOGGING_CONFIG and execution context."""
     logger.remove() # Remove default handler
@@ -216,12 +221,13 @@ def setup_logging(context: str | None = None):
         level=console_level.upper(),
         format=console_format,
         colorize=True,
+        filter=_not_access_record,
     )
 
     # --- General File Sinks (Client/Server) ---
     # Define filter functions for client and server logs
     client_filter = is_client_module
-    server_filter = is_server_module
+    server_filter = lambda record: is_server_module(record) and _not_access_record(record)
 
     # Shared log format - timestamp | level | message | module:function:line | request_id | action_id | workflow_id | step_id
     file_format = "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {message} | {name}:{function}:{line} | Req:{extra[user_request_id]} | Act:{extra[action_id]} | Wf:{extra[workflow_id]} | Step:{extra[step_id]}"

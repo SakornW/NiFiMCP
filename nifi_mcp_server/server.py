@@ -5,8 +5,7 @@ from typing import List, Dict, Optional, Any, Union, Literal
 import json
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Body, Request, Query, Header
 from fastapi.responses import JSONResponse 
-from fastapi.middleware.cors import CORSMiddleware
-from config.network_security import allowed_origin_regex, bind_host, is_allowed_origin
+from config.network_security import apply_local_only_policy, bind_host
 import os
 import sys
 from loguru import logger 
@@ -135,15 +134,9 @@ app = FastAPI(
 )
 
 # --- CORS Middleware --- #
-app.add_middleware(
-    CORSMiddleware,
-    # Only local browser origins: the API is unauthenticated and can drive NiFi.
-    # Override with NIFIMCP_ALLOWED_ORIGIN_REGEX (see config/network_security.py).
-    allow_origin_regex=allowed_origin_regex(),
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Unauthenticated API that can drive NiFi: local Host/Origin only, no cross-site writes.
+# Overrides: NIFIMCP_ALLOWED_HOSTS / NIFIMCP_ALLOWED_ORIGIN_REGEX (config/network_security.py).
+apply_local_only_policy(app)
 
 # --- FastAPI Event Handlers (REMOVED) --- #
 # @app.on_event("startup")
