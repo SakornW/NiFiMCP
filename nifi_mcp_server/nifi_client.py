@@ -50,6 +50,25 @@ DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_MAX_CONCURRENT_REQUESTS = 8
 
 
+# Provenance queries on busy instances can take longer than a normal API call
+# (31s observed on production); timing out client-side orphans the query in NiFi.
+PROVENANCE_SUBMIT_TIMEOUT_SECONDS = 120.0
+# Hard ceiling for provenance content pulled into memory by a single tool call.
+MAX_PROVENANCE_CONTENT_BYTES = 1024 * 1024
+
+
+def extract_provenance_events(query_status: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Return events from a GET /provenance/{id} 'provenance' object.
+
+    NiFi puts them under ``results.provenanceEvents``; there is no
+    ``/provenance/{id}/results`` endpoint (it always 404s).
+    """
+    if not isinstance(query_status, dict):
+        return []
+    results = query_status.get("results") or {}
+    return results.get("provenanceEvents") or query_status.get("provenanceEvents") or []
+
+
 # Define needed models locally
 class AuthParams:
     """Authentication parameters for NiFi."""
@@ -2705,7 +2724,15 @@ class NiFiClient:
         
         try:
             logger.info(f"Submitting provenance query (processor_id={processor_id!r}, flowfile_uuid={flowfile_uuid!r})")
-            response = await client.post(endpoint, json=nifi_payload)
+            response = await client.post(
+                endpoint,
+                json=nifi_payload,
+                timeout=httpx.Timeout(
+                    max(self.timeout_seconds, PROVENANCE_SUBMIT_TIMEOUT_SECONDS),
+                    connect=min(10.0, self.timeout_seconds),
+                    pool=None,
+                ),
+            )
             response.raise_for_status()
             query_response_data = response.json()
             
@@ -2762,41 +2789,6 @@ class NiFiClient:
         except Exception as e:
             logger.error(f"Error getting provenance query status for {query_id}: {_http_error_detail(e)}")
             raise ConnectionError(f"Error getting provenance query status: {_http_error_detail(e)}") from e
-
-    async def get_provenance_results(self, query_id: str) -> List[Dict[str, Any]]:
-        """Gets the results of a completed provenance query.
-        
-        Args:
-            query_id: The ID of the provenance query
-            
-        Returns:
-            List of provenance event dictionaries
-        """
-        if not self._token:
-            await self._ensure_authenticated()
-
-        client = await self._get_client()
-        endpoint = f"/provenance/{query_id}/results"
-        
-        try:
-            response = await client.get(endpoint)
-            response.raise_for_status()
-            results_data = response.json()
-            
-            # Extract the events from the response
-            results = results_data.get("provenanceResults", {})
-            events = results.get("provenanceEvents", [])
-            
-            logger.info(f"Retrieved {len(events)} provenance events for query {query_id}")
-            return events
-            
-        except httpx.HTTPStatusError as e:
-            logger.error(f"Failed to get provenance query results for {query_id}: {e.response.status_code} - {e.response.text}")
-            await self._handle_http_status_error(e, "get_provenance_results")
-            raise ConnectionError(f"Failed to get provenance query results: {e.response.status_code}, {e.response.text}") from e
-        except Exception as e:
-            logger.error(f"Error getting provenance query results for {query_id}: {_http_error_detail(e)}")
-            raise ConnectionError(f"Error getting provenance query results: {_http_error_detail(e)}") from e
 
     async def delete_provenance_query(self, query_id: str) -> None:
         """Delete a provenance query to clean up.
@@ -2857,32 +2849,46 @@ class NiFiClient:
             logger.error(f"Error getting provenance event {event_id}: {_http_error_detail(e)}")
             raise ConnectionError(f"Error getting provenance event: {_http_error_detail(e)}") from e
 
-    async def get_provenance_event_content(self, event_id: int, direction: Literal["input", "output"]) -> httpx.Response:
-        """Gets content for a specific provenance event.
-        
-        Args:
-            event_id: The ID of the provenance event
-            direction: Whether to get 'input' or 'output' content
-            
+    async def read_provenance_event_content(
+        self,
+        event_id: int,
+        direction: Literal["input", "output"],
+        max_bytes: int,
+    ) -> Tuple[bytes, bool]:
+        """Stream content for a provenance event, reading at most ``max_bytes``.
+
+        The declared content size in the event can be stale or wrong, so the limit is
+        enforced on the bytes actually read rather than trusting the metadata.
+
         Returns:
-            httpx.Response object for streaming content
+            (content, truncated) - truncated is True if more data was available.
         """
         if not self._token:
             await self._ensure_authenticated()
 
+        max_bytes = max(0, min(int(max_bytes), MAX_PROVENANCE_CONTENT_BYTES))
         client = await self._get_client()
         endpoint = f"/provenance-events/{event_id}/content/{direction}"
-        
+
         try:
-            response = await client.get(endpoint)
-            response.raise_for_status()
-            
-            # Return the response for streaming - caller should handle aclose()
-            return response
-            
+            async with client.stream("GET", endpoint) as response:
+                if response.status_code >= 400:
+                    await response.aread()
+                    response.raise_for_status()
+                buf = bytearray()
+                truncated = False
+                async for chunk in response.aiter_bytes():
+                    remaining = max_bytes - len(buf)
+                    if len(chunk) > remaining:
+                        buf.extend(chunk[:remaining])
+                        truncated = True
+                        break
+                    buf.extend(chunk)
+                return bytes(buf), truncated
+
         except httpx.HTTPStatusError as e:
             logger.error(f"Failed to get {direction} content for provenance event {event_id}: {e.response.status_code} - {e.response.text}")
-            await self._handle_http_status_error(e, "get_provenance_event_content")
+            await self._handle_http_status_error(e, "read_provenance_event_content")
             if e.response.status_code == 404:
                 raise ValueError(f"Content not available for provenance event {event_id} ({direction})") from e
             raise ConnectionError(f"Failed to get provenance event content: {e.response.status_code}, {e.response.text}") from e
