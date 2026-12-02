@@ -38,6 +38,9 @@ llm:
 
 mcp_features:
   auto_delete_enabled: true
+  # Reject tool results larger than this many JSON characters (~4 chars/token) with an
+  # error telling the model to narrow the request (smaller scope/page). 0 = no limit.
+  max_tool_result_chars: 400000
 
 # Optional: timeouts for Auto-Stop verify and controller-service disable (seconds)
 # Env overrides: NIFI_AUTO_STOP_VERIFY_SECONDS, NIFI_AUTO_STOP_VERIFY_CONNECTION_SECONDS

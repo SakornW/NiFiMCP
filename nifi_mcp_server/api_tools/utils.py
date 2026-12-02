@@ -36,13 +36,38 @@ def _estimate_tokens(obj: Any) -> int:
         return 0
 
 
-def _accumulate_session_tokens(args: tuple, kwargs: dict, result: Any) -> None:
-    """Update session_total_tokens_in and session_total_tokens_out from this tool call."""
+def _accumulate_session_tokens(args: tuple, kwargs: dict, result: Any, tool_name: str = "") -> None:
+    """Update session token counters and enforce the max tool result size.
+
+    Oversized results (e.g. documenting/listing a huge flow, big flowfile attributes)
+    can exceed client limits or the model's context and kill the session; they are
+    replaced by a ToolError that tells the model how to narrow the request.
+    """
     from ..request_context import session_total_tokens_in, session_total_tokens_out
+    try:
+        result_chars = len(json.dumps(result, default=str))
+    except Exception:
+        result_chars = 0
     tokens_in = _estimate_tokens({"args": args, "kwargs": kwargs})
-    tokens_out = _estimate_tokens(result)
-    session_total_tokens_in.set(session_total_tokens_in.get() + tokens_in)
-    session_total_tokens_out.set(session_total_tokens_out.get() + tokens_out)
+    session_total_tokens_in.set((session_total_tokens_in.get() or 0) + tokens_in)
+    limit = _max_tool_result_chars()
+    if limit and result_chars > limit:
+        _logger.warning(f"Tool '{tool_name}' result too large ({result_chars} chars > {limit}); rejecting.")
+        raise ToolError(
+            f"Result of '{tool_name}' is too large ({result_chars:,} chars, limit {limit:,}). "
+            "Narrow the request instead of retrying as-is: target a specific process_group_id, "
+            "lower max_depth, use a smaller page size with continuation_token, request a "
+            "summary/doc_optimized output profile, or exclude properties/attributes."
+        )
+    session_total_tokens_out.set((session_total_tokens_out.get() or 0) + result_chars // 4)
+
+
+def _max_tool_result_chars() -> int:
+    try:
+        from config.settings import get_max_tool_result_chars
+        return get_max_tool_result_chars()
+    except Exception:
+        return 0
 
 
 def _check_phase_and_call(tool_name: str, tool_phases_list: List[str], func: Any, *args: Any, **kwargs: Any) -> Any:
@@ -51,15 +76,15 @@ def _check_phase_and_call(tool_name: str, tool_phases_list: List[str], func: Any
     phase = current_nifi_phase.get()
     if not phase or (phase and str(phase).strip().lower() == "all"):
         result = func(*args, **kwargs)
-        _accumulate_session_tokens(args, kwargs, result)
+        _accumulate_session_tokens(args, kwargs, result, tool_name)
         return result
     if tool_name in CONTROL_TOOL_NAMES:
         result = func(*args, **kwargs)
-        _accumulate_session_tokens(args, kwargs, result)
+        _accumulate_session_tokens(args, kwargs, result, tool_name)
         return result
     if not tool_phases_list:
         result = func(*args, **kwargs)
-        _accumulate_session_tokens(args, kwargs, result)
+        _accumulate_session_tokens(args, kwargs, result, tool_name)
         return result
     allowed = [p.lower() for p in tool_phases_list]
     if phase.strip().lower() not in allowed:
@@ -68,7 +93,7 @@ def _check_phase_and_call(tool_name: str, tool_phases_list: List[str], func: Any
             f"Allowed phases for this tool: {', '.join(tool_phases_list)}."
         )
     result = func(*args, **kwargs)
-    _accumulate_session_tokens(args, kwargs, result)
+    _accumulate_session_tokens(args, kwargs, result, tool_name)
     return result
 
 
@@ -78,15 +103,15 @@ async def _check_phase_and_call_async(tool_name: str, tool_phases_list: List[str
     phase = current_nifi_phase.get()
     if not phase or (phase and str(phase).strip().lower() == "all"):
         result = await func(*args, **kwargs)
-        _accumulate_session_tokens(args, kwargs, result)
+        _accumulate_session_tokens(args, kwargs, result, tool_name)
         return result
     if tool_name in CONTROL_TOOL_NAMES:
         result = await func(*args, **kwargs)
-        _accumulate_session_tokens(args, kwargs, result)
+        _accumulate_session_tokens(args, kwargs, result, tool_name)
         return result
     if not tool_phases_list:
         result = await func(*args, **kwargs)
-        _accumulate_session_tokens(args, kwargs, result)
+        _accumulate_session_tokens(args, kwargs, result, tool_name)
         return result
     allowed = [p.lower() for p in tool_phases_list]
     if phase.strip().lower() not in allowed:
@@ -95,7 +120,7 @@ async def _check_phase_and_call_async(tool_name: str, tool_phases_list: List[str
             f"Allowed phases for this tool: {', '.join(tool_phases_list)}."
         )
     result = await func(*args, **kwargs)
-    _accumulate_session_tokens(args, kwargs, result)
+    _accumulate_session_tokens(args, kwargs, result, tool_name)
     return result
 
 

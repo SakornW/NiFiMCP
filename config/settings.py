@@ -38,7 +38,10 @@ DEFAULT_APP_CONFIG = {
         'expert_help_model': {'provider': None, 'model': None}
     },
     'mcp_features': {
-        'auto_delete_enabled': True
+        'auto_delete_enabled': True,
+        # Tool results larger than this (JSON chars) are replaced by an error asking the
+        # model to narrow the request. 0 disables the guard.
+        'max_tool_result_chars': 400000,
     },
     'operation_timeouts': {
         'auto_stop_verify_seconds': 15,
@@ -172,6 +175,14 @@ def get_feature_auto_delete_enabled(headers: dict | None = None) -> bool:
         if header_value is not None:
             return str(header_value).lower() == "true"
     return _APP_CONFIG.get('mcp_features', {}).get('auto_delete_enabled', DEFAULT_APP_CONFIG['mcp_features']['auto_delete_enabled'])
+
+def get_max_tool_result_chars() -> int:
+    """Max serialized size (chars) of a single tool result; 0 disables the guard."""
+    try:
+        return int(_APP_CONFIG.get('mcp_features', {}).get(
+            'max_tool_result_chars', DEFAULT_APP_CONFIG['mcp_features']['max_tool_result_chars']))
+    except (TypeError, ValueError):
+        return DEFAULT_APP_CONFIG['mcp_features']['max_tool_result_chars']
 
 def get_feature_auto_purge_enabled(headers: dict | None = None) -> bool:
     """Auto-Purge is always enabled. Kept for backward compatibility; headers and config are ignored."""
