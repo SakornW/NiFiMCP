@@ -17,6 +17,33 @@ from nifi_mcp_server.api_tools.flow_as_code import (
 from nifi_mcp_server.request_context import current_nifi_client
 
 
+@pytest.fixture(autouse=True)
+def _allow_tmp_flow_root(tmp_path, monkeypatch):
+    """Tests write under tmp_path; allow it as a flow_file_roots entry."""
+    import config.settings as settings
+
+    nifi_cfg = dict(settings._APP_CONFIG.get("nifi", {}))
+    nifi_cfg["flow_file_roots"] = [str(tmp_path)]
+    monkeypatch.setitem(settings._APP_CONFIG, "nifi", nifi_cfg)
+
+
+@pytest.mark.anyio
+async def test_paths_outside_roots_or_non_json_are_rejected(tmp_path):
+    with pytest.raises(ToolError, match="outside the allowed"):
+        await diff_flow_json(path_a="/etc/passwd.json", path_b=str(tmp_path / "b.json"))
+    with pytest.raises(ToolError, match=r"Only \.json"):
+        await diff_flow_json(path_a=str(tmp_path / "a.txt"), path_b=str(tmp_path / "b.json"))
+    with pytest.raises(ToolError, match="outside the allowed"):
+        await diff_flow_json(path_a=str(tmp_path / ".." / "escape.json"), path_b=str(tmp_path / "b.json"))
+    mock_client = MagicMock()
+    token = current_nifi_client.set(mock_client)
+    try:
+        with pytest.raises(ToolError, match=r"Only \.json"):
+            await export_flow_to_path(path=str(tmp_path / ".bashrc"))
+    finally:
+        current_nifi_client.reset(token)
+
+
 @pytest.mark.anyio
 async def test_export_flow_to_path_writes_named_file(tmp_path):
     mock_client = MagicMock()

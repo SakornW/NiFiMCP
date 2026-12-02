@@ -22,6 +22,8 @@ parent_dir = os.path.dirname(current_dir)
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
+from config.network_security import allowed_origin_regex, bind_host, is_allowed_origin
+
 # Setup logging
 try:
     from config.logging_setup import setup_logging
@@ -47,7 +49,9 @@ app = FastAPI(
 # Add CORS middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Configure appropriately for production
+    # Only local browser origins: the API is unauthenticated and can drive NiFi.
+    # Override with NIFIMCP_ALLOWED_ORIGIN_REGEX (see config/network_security.py).
+    allow_origin_regex=allowed_origin_regex(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -86,6 +90,13 @@ async def get_index():
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     """WebSocket endpoint for real-time communication."""
+    # Browsers do not apply CORS to WebSockets: without this check any web page the
+    # user visits could open ws://localhost:<port>/ws and drive the chat/NiFi tools.
+    origin = websocket.headers.get("origin")
+    if not is_allowed_origin(origin):
+        logger.warning(f"Rejecting WebSocket from disallowed origin: {origin}")
+        await websocket.close(code=1008)
+        return
     await manager.connect(websocket)
     
     try:
@@ -207,7 +218,7 @@ if __name__ == "__main__":
     import uvicorn
     uvicorn.run(
         "api.main:app",
-        host="0.0.0.0",
+        host=bind_host(),  # 127.0.0.1 unless NIFIMCP_BIND_HOST is set
         port=8000,
         reload=True,
         log_level="info"

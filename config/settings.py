@@ -161,6 +161,25 @@ def get_flow_export_directory() -> str:
         path = PROJECT_ROOT / path
     return str(path.resolve())
 
+def get_flow_file_roots() -> list[str]:
+    """Directories the flow-as-code tools may read/write JSON in (absolute, resolved).
+
+    Configure with nifi.flow_file_roots (list; relative entries resolve against
+    PROJECT_ROOT). Defaults to the project root and the flow export directory.
+    """
+    raw = _APP_CONFIG.get('nifi', {}).get('flow_file_roots') or []
+    if isinstance(raw, str):
+        raw = [raw]
+    roots = []
+    for entry in raw:
+        path = Path(os.path.expanduser(str(entry)))
+        if not path.is_absolute():
+            path = PROJECT_ROOT / path
+        roots.append(str(path.resolve()))
+    if not roots:
+        roots = [str(PROJECT_ROOT.resolve()), get_flow_export_directory()]
+    return roots
+
 # --- MCP Feature Flags --- Accessors ---
 def get_feature_auto_stop_enabled(headers: dict | None = None) -> bool:
     """Auto-Stop is always enabled. Kept for backward compatibility; headers and config are ignored."""

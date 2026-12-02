@@ -7,6 +7,7 @@ across multiple processes (frontend API and MCP server).
 
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Optional, Dict
 from loguru import logger
@@ -33,11 +34,40 @@ class TokenStore:
         self._ensure_store_file()
     
     def _ensure_store_file(self):
-        """Ensure the token store file exists."""
+        """Ensure the token store file exists and is readable only by the owner."""
         if not self.store_path.exists():
-            self.store_path.write_text("{}")
+            self._atomic_write({})
             self.logger.debug(f"Created token store file: {self.store_path}")
-    
+        else:
+            self._restrict_permissions()
+
+    def _restrict_permissions(self):
+        # Bearer tokens grant full NiFi access as the user: never world/group readable.
+        try:
+            if os.name == "posix" and (self.store_path.stat().st_mode & 0o077):
+                os.chmod(self.store_path, 0o600)
+        except OSError as e:
+            self.logger.warning(f"Could not restrict permissions on {self.store_path}: {e}")
+
+    def _atomic_write(self, data: Dict[str, str]):
+        """Write via a 0600 temp file + rename so readers never see a truncated file."""
+        directory = self.store_path.parent if str(self.store_path.parent) else Path(".")
+        fd, tmp = tempfile.mkstemp(prefix=".nifi_tokens.", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            if os.name == "posix":
+                os.chmod(tmp, 0o600)
+            os.replace(tmp, self.store_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
     def _read_store(self) -> Dict[str, str]:
         """Read tokens from file with locking."""
         self._ensure_store_file()
@@ -66,28 +96,13 @@ class TokenStore:
             return {}
     
     def _write_store(self, data: Dict[str, str]):
-        """Write tokens to file with locking."""
-        self._ensure_store_file()
+        """Write tokens atomically (owner-only permissions)."""
         try:
-            with open(self.store_path, 'w') as f:
-                # Try to acquire exclusive lock (write) - Unix only
-                if HAS_FCNTL:
-                    try:
-                        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-                    except (OSError, AttributeError):
-                        pass
-                try:
-                    json.dump(data, f, indent=2)
-                finally:
-                    if HAS_FCNTL:
-                        try:
-                            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-                        except (OSError, AttributeError):
-                            pass
+            self._atomic_write(data)
         except Exception as e:
             self.logger.error(f"Error writing token store: {e}")
             raise
-    
+
     def set_token(self, server_id: str, token: str):
         """Store a token for a server."""
         data = self._read_store()

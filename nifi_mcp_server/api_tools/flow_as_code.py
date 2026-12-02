@@ -14,6 +14,8 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 from mcp.server.fastmcp.exceptions import ToolError
 
+from config.settings import get_flow_file_roots
+
 from ..core import mcp
 from ..flow_diff import DEFAULT_IGNORE_KEYS, diff_flow_documents
 from ..request_context import (
@@ -34,9 +36,25 @@ def _require_client():
 
 
 def _resolve_path(path: str) -> Path:
+    """Resolve a model-supplied path, allowing only .json files under configured roots.
+
+    These tools run with the MCP server's file-system permissions and the path comes
+    from the model (and so, potentially, from prompt-injected flow content). Without
+    this check a model could overwrite arbitrary files (shell rc files, keys, ...) or
+    read any JSON file on disk and upload it to NiFi.
+    """
     if not path or not str(path).strip():
         raise ToolError("path is required.")
-    return Path(path).expanduser().resolve()
+    resolved = Path(path).expanduser().resolve()
+    if resolved.suffix.lower() != ".json":
+        raise ToolError(f"Only .json flow definition files are allowed (got {resolved.name!r}).")
+    roots = [Path(r) for r in get_flow_file_roots()]
+    if not any(resolved == r or r in resolved.parents for r in roots):
+        raise ToolError(
+            f"Path {resolved} is outside the allowed flow directories: "
+            f"{', '.join(str(r) for r in roots)}. Add a directory to nifi.flow_file_roots in config.yaml."
+        )
+    return resolved
 
 
 def _load_flow_json(path: Path) -> Dict[str, Any]:

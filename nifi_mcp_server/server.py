@@ -6,6 +6,7 @@ import json
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Body, Request, Query, Header
 from fastapi.responses import JSONResponse 
 from fastapi.middleware.cors import CORSMiddleware
+from config.network_security import allowed_origin_regex, bind_host, is_allowed_origin
 import os
 import sys
 from loguru import logger 
@@ -136,7 +137,9 @@ app = FastAPI(
 # --- CORS Middleware --- #
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Permissive for now
+    # Only local browser origins: the API is unauthenticated and can drive NiFi.
+    # Override with NIFIMCP_ALLOWED_ORIGIN_REGEX (see config/network_security.py).
+    allow_origin_regex=allowed_origin_regex(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -763,7 +766,7 @@ if __name__ == "__main__":
     # Disable default access logs to potentially reduce noise/interleaving
     uvicorn.run(
         app,
-        host="0.0.0.0",
+        host=bind_host(),  # 127.0.0.1 unless NIFIMCP_BIND_HOST is set
         port=port,
         log_level="info",  # Keep uvicorn's own level if desired
         access_log=False,  # Disable standard access log lines
