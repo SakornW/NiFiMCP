@@ -816,7 +816,7 @@ async def list_nifi_objects(
                 elif object_type == "controller_services":
                     raw_objects = await nifi_client.list_controller_services(target_pg_id, user_request_id=user_request_id, action_id=action_id)
                     objects = _format_controller_service_summary(raw_objects)
-                    
+
                 local_logger.info(f"Found {len(objects)} {object_type} directly within PG {target_pg_id}")
                 return objects
             else: # recursive

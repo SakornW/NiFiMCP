@@ -44,4 +44,13 @@ workflow_debug_file:
   path: "{log_directory}/workflow.log"
   level: "WARNING"
   rotation: null # Overwrite on start
-  # Format is handled by _serialize_record function in logging_setup.py 
+  # Format is handled by _serialize_record function in logging_setup.py
+
+# NiFi API Access Log (one line per outbound HTTP call to NiFi).
+# Append-only so the operator can audit which endpoints the agent has hit
+# across restarts.
+access_file:
+  enabled: true
+  path: "{log_directory}/access.log"
+  level: "INFO"
+  format: "{time:YYYY-MM-DD HH:mm:ss.SSS} | {extra[server_id]:<14} | {extra[method]:<6} | {extra[status]:>3} | {extra[duration_ms]:>6}ms | {message}"

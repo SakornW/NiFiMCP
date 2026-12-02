@@ -45,6 +45,49 @@ def _is_transient_httpx_error(exc: BaseException) -> bool:
     )
 
 
+async def _log_nifi_api_access(response: httpx.Response) -> None:
+    """httpx response event hook: emit one access-log line per NiFi API call.
+
+    Captures method, URL path (with query), status code and latency. No bodies
+    and no headers. Records are tagged with ``is_nifi_access=True`` so the
+    dedicated access.log sink in logging_setup.py picks them up and the
+    interface middleware leaves the message untouched.
+    """
+    try:
+        # Local import to avoid any circular-import risk at module load.
+        from .request_context import current_nifi_server_id, get_selected_nifi_server_id
+        request = response.request
+        path = request.url.path
+        if request.url.query:
+            path = f"{path}?{request.url.query.decode('ascii', errors='replace')}"
+        # httpx populates Response.elapsed only after the body is read/closed.
+        # Force a read here so .elapsed is meaningful; downstream code already
+        # reads the body via .json()/.text, so this just pre-buffers it.
+        await response.aread()
+        duration_ms = int(response.elapsed.total_seconds() * 1000)
+        # In stdio, set_nifi_server runs in a child task whose ContextVar mutation
+        # doesn't propagate to sibling tool invocations — so the ContextVar reads
+        # the stale startup value. The module-level selection is updated unconditionally
+        # by set_nifi_server, so it's the authoritative source. ContextVar is the
+        # fallback for web/HTTP context (where module-global isn't set per-request).
+        server_id = get_selected_nifi_server_id() or current_nifi_server_id.get() or "-"
+        logger.bind(
+            is_nifi_access=True,
+            server_id=server_id,
+            method=request.method,
+            status=response.status_code,
+            duration_ms=duration_ms,
+        ).info(path)
+    except Exception as exc:
+        # Access logging must never break a real API call, but a silent
+        # failure here would defeat the audit-log purpose — surface the
+        # cause via server.log so the operator notices.
+        logger.warning(f"_log_nifi_api_access failed: {exc!r}")
+
+
+_NIFI_ACCESS_EVENT_HOOKS = {"response": [_log_nifi_api_access]}
+
+
 # Define needed models locally
 class AuthParams:
     """Authentication parameters for NiFi."""
@@ -156,7 +199,8 @@ class NiFiClient:
             verify=self.tls_verify,
             headers=headers,
             cookies=cookies if cookies else None,
-            timeout=30.0 # Keep timeout
+            timeout=30.0, # Keep timeout
+            event_hooks=_NIFI_ACCESS_EVENT_HOOKS,
         )
         return self._client
 
@@ -164,8 +208,8 @@ class NiFiClient:
         """Gets the authentication configuration from NiFi."""
         if self._auth_config:
             return self._auth_config
-            
-        async with httpx.AsyncClient(base_url=self.base_url, verify=self.tls_verify) as client:
+
+        async with httpx.AsyncClient(base_url=self.base_url, verify=self.tls_verify, event_hooks=_NIFI_ACCESS_EVENT_HOOKS) as client:
             endpoint = "/authentication/configuration"
             try:
                 response = await client.get(endpoint)
@@ -244,8 +288,8 @@ class NiFiClient:
         # Prepare Basic Auth header
         credentials_b64 = base64.b64encode(f"{username}:{password}".encode()).decode()
         basic_auth_header = f"Basic {credentials_b64}"
-        
-        async with httpx.AsyncClient(base_url=self.base_url, verify=self.tls_verify) as client:
+
+        async with httpx.AsyncClient(base_url=self.base_url, verify=self.tls_verify, event_hooks=_NIFI_ACCESS_EVENT_HOOKS) as client:
             try:
                 # Try multiple endpoints and methods
                 token_endpoints = [
@@ -380,7 +424,7 @@ class NiFiClient:
         username, password = await self._get_credentials(server_id)
         
         # Fall back to username/password authentication (NiFi 1.x style)
-        async with httpx.AsyncClient(base_url=self.base_url, verify=self.tls_verify) as auth_client:
+        async with httpx.AsyncClient(base_url=self.base_url, verify=self.tls_verify, event_hooks=_NIFI_ACCESS_EVENT_HOOKS) as auth_client:
             endpoint = "/access/token"
             try:
                 logger.info(f"Authenticating with NiFi at {self.base_url}{endpoint}")
